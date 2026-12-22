@@ -1,0 +1,448 @@
+import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { EventEmitter } from "node:events";
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+import { WebSocketServer, type WebSocket } from "ws";
+import { OcppConnection, OcppError, type Direction, type Kind, type Payload } from "./connection.ts";
+import type { Db } from "./db.ts";
+import { parseTime, readMeter } from "./meter.ts";
+
+export const OCPP_PATH = "/ocpp/";
+const HEARTBEAT_S = 300;
+const PORTAL_TAG_VALID_MS = 10 * 60_000;
+const MESSAGES_KEPT = 2000;
+const MAX_UNKNOWN_STATIONS = 20;
+
+/** Ustawienia wysyłane do stacji po starcie. Stacja może je zgubić po restarcie, więc sprawdzamy je za każdym razem. */
+export const DESIRED_CONFIG: Record<string, string> = {
+  MeterValuesSampledData: "Energy.Active.Import.Register,Power.Active.Import,Current.Import,Voltage",
+  MeterValueSampleInterval: "30",
+  HeartbeatInterval: String(HEARTBEAT_S),
+  // O każdej karcie decyduje serwer, dzięki czemu blokada karty działa od razu.
+  LocalPreAuthorize: "false",
+  AuthorizationCacheEnabled: "false",
+  StopTransactionOnInvalidId: "true",
+};
+
+export type AuthStatus = "Accepted" | "Blocked" | "Invalid";
+type Source = "portal" | "rfid" | "unknown";
+
+interface Session {
+  connection: OcppConnection;
+  connectedAt: Date;
+  alive: boolean;
+  booted: boolean;
+}
+
+export interface CentralOptions {
+  callTimeoutMs?: number;
+  /** Po tylu ms bez BootNotification prosimy o nią stację. */
+  bootWaitMs?: number;
+  /** Po tylu ms zatrzymujemy sesję, której stacja nie przerwała mimo odmowy autoryzacji. */
+  invalidStopMs?: number;
+}
+
+export function normalizeTag(value: unknown): string {
+  return String(value ?? "").trim().toUpperCase();
+}
+
+export function hashPassword(password: string): string {
+  const salt = randomBytes(16);
+  return `${salt.toString("hex")}:${scryptSync(password, salt, 32).toString("hex")}`;
+}
+
+function verifyPassword(password: string, stored: string): boolean {
+  const [salt = "", hash = ""] = stored.split(":");
+  return timingSafeEqual(scryptSync(password, Buffer.from(salt, "hex"), 32), Buffer.from(hash, "hex"));
+}
+
+/** Klucza stacji nie zapisujemy w dzienniku. */
+function redact(payload: any): unknown {
+  if (payload?.key === "AuthorizationKey") return { ...payload, value: "***" };
+  if (Array.isArray(payload?.configurationKey)) {
+    return { ...payload, configurationKey: payload.configurationKey.map((k: any) => (k?.key === "AuthorizationKey" ? { ...k, value: "***" } : k)) };
+  }
+  return payload;
+}
+
+/** Porównuje ustawienia bez względu na zapis logiczny (1/true) i kolejność listy. */
+function sameSetting(a: string, b: string): boolean {
+  const norm = (v: string) =>
+    v.split(",").map((x) => x.trim().toLowerCase()).map((x) => (x === "true" ? "1" : x === "false" ? "0" : x)).sort().join(",");
+  return norm(a) === norm(b);
+}
+
+/** Serwer centralny OCPP 1.6J. Emituje "change", gdy zmienia się coś widocznego w portalu. */
+export class CentralSystem extends EventEmitter {
+  readonly unknownStations = new Map<string, Date>();
+  private db: Db;
+  private options: Required<CentralOptions>;
+  private sessions = new Map<string, Session>();
+  private wss: WebSocketServer;
+  private logQueue: Promise<unknown> = Promise.resolve();
+  private logCount = 0;
+  private closing = false;
+  private pingTimer: NodeJS.Timeout;
+  private timers = new Set<NodeJS.Timeout>();
+
+  constructor(db: Db, options: CentralOptions = {}) {
+    super();
+    this.db = db;
+    this.options = { callTimeoutMs: 30_000, bootWaitMs: 10_000, invalidStopMs: 10_000, ...options };
+    this.wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: 256 * 1024,
+      handleProtocols: (offered) => (offered.has("ocpp1.6") ? "ocpp1.6" : false),
+    });
+    this.pingTimer = setInterval(() => this.pingAll(), 45_000);
+  }
+
+  isOnline(stationId: string): boolean {
+    return this.sessions.has(stationId);
+  }
+
+  async close(): Promise<void> {
+    this.closing = true;
+    clearInterval(this.pingTimer);
+    for (const t of this.timers) clearTimeout(t);
+    for (const s of this.sessions.values()) s.connection.ws.close(1012, "Restart serwera");
+    this.sessions.clear();
+    this.wss.close();
+    await this.logQueue;
+  }
+
+  // --- Połączenia ---
+
+  async handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    socket.on("error", () => socket.destroy());
+    const reject = (status: string, header = "") => {
+      socket.end(`HTTP/1.1 ${status}\r\n${header}Connection: close\r\nContent-Length: 0\r\n\r\n`);
+    };
+    const id = stationIdFromUrl(req.url ?? "");
+    if (!id) return reject("404 Not Found");
+
+    const [station] = await this.db.query<{ password_hash: string | null }>("select password_hash from stations where id = $1", [id]);
+    if (!station) {
+      if (this.unknownStations.size < MAX_UNKNOWN_STATIONS || this.unknownStations.has(id)) {
+        this.unknownStations.set(id, new Date());
+        this.emit("change");
+      }
+      return reject("404 Not Found");
+    }
+    if (station.password_hash) {
+      const [scheme, encoded = ""] = (req.headers.authorization ?? "").split(" ");
+      const decoded = Buffer.from(encoded, "base64").toString();
+      const separator = decoded.indexOf(":");
+      const ok =
+        scheme?.toLowerCase() === "basic" &&
+        decoded.slice(0, separator) === id &&
+        verifyPassword(decoded.slice(separator + 1), station.password_hash);
+      if (!ok) {
+        console.warn(`Stacja ${id}: błędne hasło`);
+        return reject("401 Unauthorized", 'WWW-Authenticate: Basic realm="ocpp"\r\n');
+      }
+    }
+    this.wss.handleUpgrade(req, socket, head, (ws) => this.accept(id, ws));
+  }
+
+  private accept(id: string, ws: WebSocket): void {
+    this.sessions.get(id)?.connection.ws.terminate();
+    const session: Session = {
+      connectedAt: new Date(),
+      alive: true,
+      booted: false,
+      connection: new OcppConnection(
+        ws,
+        {
+          onCall: (action, payload) => this.onCall(id, session, action, payload),
+          onMessage: (direction, kind, action, payload) => this.log(id, direction, kind, action, payload),
+        },
+        this.options.callTimeoutMs,
+      ),
+    };
+    this.sessions.set(id, session);
+    console.log(`Stacja ${id}: połączona`);
+    ws.on("pong", () => (session.alive = true));
+    ws.on("message", () => (session.alive = true));
+    ws.on("error", (err) => console.warn(`Stacja ${id}: ${err.message}`));
+    ws.on("close", (code) => {
+      console.log(`Stacja ${id}: rozłączona (${code})`);
+      if (this.sessions.get(id) === session) this.sessions.delete(id);
+      this.touch(id);
+    });
+    // Po zerwaniu samego połączenia stacja nie musi wysyłać BootNotification ani statusu, więc o nie prosimy.
+    this.later(this.options.bootWaitMs, async () => {
+      if (session.booted || this.sessions.get(id) !== session) return;
+      await session.connection.call("TriggerMessage", { requestedMessage: "BootNotification" }).catch(() => {});
+      await session.connection.call("TriggerMessage", { requestedMessage: "StatusNotification" }).catch(() => {});
+    });
+    this.touch(id);
+  }
+
+  private pingAll(): void {
+    for (const session of this.sessions.values()) {
+      if (!session.alive) {
+        session.connection.ws.terminate();
+        continue;
+      }
+      session.alive = false;
+      session.connection.ws.ping();
+    }
+  }
+
+  private later(ms: number, task: () => Promise<unknown>): void {
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      task().catch((err) => console.error("Błąd zadania w tle:", err.message));
+    }, ms);
+    this.timers.add(timer);
+  }
+
+  private touch(id: string): void {
+    if (this.closing) return;
+    this.db.query("update stations set last_seen_at = now() where id = $1", [id]).then(
+      () => this.emit("change"),
+      (err) => console.error("Błąd bazy:", err.message),
+    );
+  }
+
+  private log(id: string, direction: Direction, kind: Kind, action: string | undefined, payload: unknown): void {
+    if (this.closing) return;
+    const text = JSON.stringify(redact(payload) ?? null);
+    const prune = ++this.logCount % 200 === 0;
+    this.logQueue = this.logQueue
+      .then(() =>
+        this.db.query("insert into messages (station_id, direction, kind, action, payload) values ($1, $2, $3, $4, $5)", [id, direction, kind, action ?? null, text]),
+      )
+      .then(() =>
+        prune
+          ? this.db.query(
+              "delete from messages where station_id = $1 and id < (select min(id) from (select id from messages where station_id = $1 order by id desc limit $2) kept)",
+              [id, MESSAGES_KEPT],
+            )
+          : undefined,
+      )
+      .catch((err) => console.error("Błąd zapisu dziennika:", err.message));
+  }
+
+  // --- Komunikaty od stacji ---
+
+  private async onCall(id: string, session: Session, action: string, p: Payload): Promise<Payload> {
+    const response = await this.dispatch(id, session, action, p);
+    this.touch(id);
+    return response;
+  }
+
+  private async dispatch(id: string, session: Session, action: string, p: Payload): Promise<Payload> {
+    switch (action) {
+      case "BootNotification":
+        return this.onBoot(id, session, p);
+      case "Heartbeat":
+        return { currentTime: new Date().toISOString() };
+      case "StatusNotification":
+        return this.onStatus(id, p);
+      case "Authorize":
+        return { idTagInfo: { status: (await this.authorize(id, p.idTag, new Date())).status } };
+      case "StartTransaction":
+        return this.onStart(id, p);
+      case "MeterValues":
+        return this.onMeterValues(id, p);
+      case "StopTransaction":
+        return this.onStop(id, p);
+      case "DataTransfer":
+        return { status: "UnknownVendorId" };
+      case "SignCertificate":
+        return { status: "Rejected" };
+      case "DiagnosticsStatusNotification":
+      case "FirmwareStatusNotification":
+      case "LogStatusNotification":
+      case "SecurityEventNotification":
+      case "SignedFirmwareStatusNotification":
+        return {};
+      default:
+        throw new OcppError("NotImplemented", `${action} is not supported`);
+    }
+  }
+
+  private async onBoot(id: string, session: Session, p: Payload): Promise<Payload> {
+    await this.db.query(
+      "update stations set vendor = $2, model = $3, firmware = $4, serial = $5, booted_at = now() where id = $1",
+      [id, p.chargePointVendor ?? null, p.chargePointModel ?? null, p.firmwareVersion ?? null, p.chargePointSerialNumber ?? p.chargeBoxSerialNumber ?? null],
+    );
+    session.booted = true;
+    // Chwila przerwy, żeby odpowiedź na BootNotification dotarła przed naszymi wywołaniami.
+    this.later(500, () => this.configure(session));
+    return { status: "Accepted", currentTime: new Date().toISOString(), interval: HEARTBEAT_S };
+  }
+
+  private async configure(session: Session): Promise<void> {
+    const current = await session.connection.call("GetConfiguration", { key: Object.keys(DESIRED_CONFIG) });
+    for (const item of Array.isArray(current.configurationKey) ? current.configurationKey : []) {
+      const desired = DESIRED_CONFIG[item?.key];
+      const value = String(item?.value ?? "");
+      if (desired === undefined || item.readonly === true || sameSetting(value, desired)) continue;
+      // Część stacji zapisuje wartości logiczne jako 0/1, więc odpowiadamy w tym samym formacie.
+      const numeric = /^[01]$/.test(value) && /^(true|false)$/.test(desired);
+      await session.connection.call("ChangeConfiguration", { key: item.key, value: numeric ? (desired === "true" ? "1" : "0") : desired });
+    }
+  }
+
+  private async onStatus(id: string, p: Payload): Promise<Payload> {
+    if (!Number.isInteger(p.connectorId) || typeof p.status !== "string") {
+      throw new OcppError("FormationViolation", "connectorId and status are required");
+    }
+    await this.db.query(
+      `insert into connectors (station_id, connector_id, status, error_code, info, updated_at) values ($1, $2, $3, $4, $5, now())
+       on conflict (station_id, connector_id) do update set status = $3, error_code = $4, info = $5, updated_at = now()`,
+      [id, p.connectorId, p.status, p.errorCode === "NoError" ? null : (p.errorCode ?? null), p.info ?? null],
+    );
+    return {};
+  }
+
+  /** Jedyne miejsce, w którym zapada decyzja, czy dany identyfikator może ładować. */
+  private async authorize(stationId: string, rawTag: unknown, at: Date): Promise<{ tag: string; status: AuthStatus; source: Source }> {
+    const tag = normalizeTag(rawTag);
+    const [portal] = await this.db.query<{ station_id: string; created_at: Date }>("select station_id, created_at from portal_tags where id_tag = $1", [tag]);
+    if (portal) {
+      // Zegar stacji bywa przestawiony, a sesja może dotrzeć z opóźnieniem, więc wystarczy, że zgadza się jeden z czasów.
+      const issued = new Date(portal.created_at).getTime();
+      const fresh = [Date.now(), at.getTime()].some((t) => Math.abs(t - issued) <= PORTAL_TAG_VALID_MS);
+      const valid = portal.station_id === stationId && fresh;
+      return { tag, status: valid ? "Accepted" : "Invalid", source: "portal" };
+    }
+    const [card] = await this.db.query<{ blocked: boolean }>("select blocked from cards where id_tag = $1", [tag]);
+    if (card) return { tag, status: card.blocked ? "Blocked" : "Accepted", source: "rfid" };
+    if (tag && tag.length <= 20) {
+      await this.db.query(
+        "insert into unknown_cards (id_tag, station_id) values ($1, $2) on conflict (id_tag) do update set station_id = $2, seen_at = now()",
+        [tag, stationId],
+      );
+    }
+    return { tag, status: "Invalid", source: "unknown" };
+  }
+
+  private async onStart(id: string, p: Payload): Promise<Payload> {
+    if (!Number.isInteger(p.connectorId) || typeof p.idTag !== "string" || !Number.isFinite(p.meterStart)) {
+      throw new OcppError("FormationViolation", "connectorId, idTag and meterStart are required");
+    }
+    const startedAt = parseTime(p.timestamp);
+    const meterStart = Math.round(p.meterStart);
+    const { tag, status, source } = await this.authorize(id, p.idTag, startedAt);
+
+    // Stacja ponawia StartTransaction, gdy nie dostanie odpowiedzi. Ta sama sesja musi dostać ten sam numer.
+    const key = [id, p.connectorId, tag, startedAt.toISOString(), meterStart];
+    const [created] = await this.db.query<{ id: number }>(
+      `insert into transactions (station_id, connector_id, id_tag, started_at, meter_start, source, auth_status)
+       values ($1, $2, $3, $4, $5, $6, $7) on conflict do nothing returning id`,
+      [...key, source, status],
+    );
+    if (!created) {
+      const [existing] = await this.db.query<{ id: number; auth_status: AuthStatus }>(
+        "select id, auth_status from transactions where station_id = $1 and connector_id = $2 and id_tag = $3 and started_at = $4 and meter_start = $5",
+        key,
+      );
+      return { transactionId: existing!.id, idTagInfo: { status: existing!.auth_status } };
+    }
+    // Na złączu trwa najwyżej jedna sesja. Jeśli wcześniejsza nie ma końca, jego komunikat przepadł.
+    await this.db.query(
+      `update transactions set stopped_at = coalesce(meter_at, $3), meter_stop = coalesce(meter_last, meter_start), stop_reason = 'Lost', power_w = null
+       where station_id = $1 and connector_id = $2 and stopped_at is null and id <> $4 and started_at <= $3`,
+      [id, p.connectorId, startedAt.toISOString(), created.id],
+    );
+    if (status !== "Accepted") this.later(this.options.invalidStopMs, () => this.stopIfOpen(id, created.id));
+    return { transactionId: created.id, idTagInfo: { status } };
+  }
+
+  private async stopIfOpen(stationId: string, transactionId: number): Promise<void> {
+    const open = await this.db.query("select 1 from transactions where id = $1 and stopped_at is null", [transactionId]);
+    if (open.length) await this.call(stationId, "RemoteStopTransaction", { transactionId });
+  }
+
+  private async onMeterValues(id: string, p: Payload): Promise<Payload> {
+    await this.saveReading(id, p.transactionId, p.connectorId, p.meterValue);
+    return {};
+  }
+
+  private async saveReading(id: string, transactionId: unknown, connectorId: unknown, meterValue: unknown): Promise<void> {
+    const r = readMeter(meterValue);
+    if (!r) return;
+    await this.db.query(
+      `update transactions set
+         meter_last = coalesce($4, meter_last), power_w = coalesce($5, power_w),
+         current_a = coalesce($6, current_a), voltage_v = coalesce($7, voltage_v), meter_at = $8
+       where station_id = $1 and stopped_at is null and (id = $2 or ($2::int is null and connector_id = $3))`,
+      [
+        id,
+        Number.isInteger(transactionId) ? transactionId : null,
+        Number.isInteger(connectorId) ? connectorId : null,
+        r.energyWh === undefined ? null : Math.round(r.energyWh),
+        r.powerW ?? null,
+        r.currentA ?? null,
+        r.voltageV ?? null,
+        r.at.toISOString(),
+      ],
+    );
+  }
+
+  private async onStop(id: string, p: Payload): Promise<Payload> {
+    if (!Number.isInteger(p.transactionId) || !Number.isFinite(p.meterStop)) {
+      throw new OcppError("FormationViolation", "transactionId and meterStop are required");
+    }
+    // Sesję uznaną wcześniej za utraconą poprawiamy, gdy stacja jednak dośle jej prawdziwy koniec.
+    const updated = await this.db.query(
+      `update transactions set stopped_at = $3, meter_stop = $4, stop_reason = $5, power_w = null
+       where id = $1 and station_id = $2 and (stopped_at is null or stop_reason = 'Lost') returning id`,
+      [p.transactionId, id, parseTime(p.timestamp).toISOString(), Math.round(p.meterStop), p.reason ?? "Local"],
+    );
+    if (!updated.length) console.warn(`Stacja ${id}: koniec nieznanej lub już zamkniętej sesji ${p.transactionId}`);
+    // Koniec sesji przyjmujemy zawsze. Inaczej stacja ponawiałaby go bez końca.
+    return p.idTag ? { idTagInfo: { status: (await this.authorizeForStop(p.idTag)) } } : {};
+  }
+
+  private async authorizeForStop(rawTag: unknown): Promise<AuthStatus> {
+    const [card] = await this.db.query<{ blocked: boolean }>("select blocked from cards where id_tag = $1", [normalizeTag(rawTag)]);
+    if (card) return card.blocked ? "Blocked" : "Accepted";
+    const [portal] = await this.db.query("select 1 from portal_tags where id_tag = $1", [normalizeTag(rawTag)]);
+    return portal ? "Accepted" : "Invalid";
+  }
+
+  // --- Polecenia z portalu ---
+
+  call(stationId: string, action: string, payload: Payload): Promise<Payload> {
+    const session = this.sessions.get(stationId);
+    if (!session) return Promise.reject(new OcppError("Disconnected", "Stacja nie jest połączona"));
+    return session.connection.call(action, payload);
+  }
+
+  /** Autoryzuje ładowanie z portalu. Każda autoryzacja dostaje jednorazowy identyfikator ważny 10 minut. */
+  async remoteStart(stationId: string, connectorId: number): Promise<string> {
+    const tag = `PORTAL${randomBytes(7).toString("hex").toUpperCase()}`; // 20 znaków, limit OCPP
+    await this.db.query("insert into portal_tags (id_tag, station_id, connector_id) values ($1, $2, $3)", [tag, stationId, connectorId]);
+    const { status } = await this.call(stationId, "RemoteStartTransaction", { connectorId, idTag: tag });
+    if (status !== "Accepted") await this.db.query("delete from portal_tags where id_tag = $1", [tag]);
+    return String(status);
+  }
+
+  async remoteStop(stationId: string, transactionId: number): Promise<string> {
+    return String((await this.call(stationId, "RemoteStopTransaction", { transactionId })).status);
+  }
+
+  disconnect(stationId: string): void {
+    this.sessions.get(stationId)?.connection.ws.close(1000);
+  }
+}
+
+export function stationIdFromUrl(url: string): string | undefined {
+  const path = url.split("?")[0]!.replace(/\/{2,}/g, "/");
+  if (!path.startsWith(OCPP_PATH)) return undefined;
+  try {
+    const id = decodeURIComponent(path.slice(OCPP_PATH.length)).replace(/\/$/, "");
+    return isStationId(id) ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function isStationId(id: string): boolean {
+  return /^[\w.:-]{1,64}$/.test(id);
+}

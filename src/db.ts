@@ -1,0 +1,103 @@
+import { mkdirSync } from "node:fs";
+
+/** Minimalny wspólny interfejs dla PostgreSQL (serwer) i PGlite (lokalnie, bez instalacji). */
+export interface Db {
+  query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
+  close(): Promise<void>;
+}
+
+const SCHEMA = [
+  `create table if not exists stations (
+    id text primary key,
+    name text not null,
+    password_hash text,
+    vendor text, model text, firmware text, serial text,
+    booted_at timestamptz,
+    last_seen_at timestamptz,
+    created_at timestamptz not null default now()
+  )`,
+  `create table if not exists connectors (
+    station_id text not null references stations(id) on delete cascade,
+    connector_id integer not null,
+    status text not null,
+    error_code text,
+    info text,
+    updated_at timestamptz not null default now(),
+    primary key (station_id, connector_id)
+  )`,
+  `create table if not exists cards (
+    id_tag text primary key,
+    label text not null,
+    blocked boolean not null default false,
+    created_at timestamptz not null default now()
+  )`,
+  // Karty, które ktoś przyłożył, a których nie ma na liście. Operator może je dodać jednym kliknięciem.
+  `create table if not exists unknown_cards (
+    id_tag text primary key,
+    station_id text not null references stations(id) on delete cascade,
+    seen_at timestamptz not null default now()
+  )`,
+  // Jednorazowe identyfikatory wydawane przy autoryzacji ładowania z portalu.
+  `create table if not exists portal_tags (
+    id_tag text primary key,
+    station_id text not null references stations(id) on delete cascade,
+    connector_id integer not null,
+    created_at timestamptz not null default now()
+  )`,
+  `create table if not exists transactions (
+    id serial primary key,
+    station_id text not null references stations(id),
+    connector_id integer not null,
+    id_tag text not null,
+    source text not null,
+    auth_status text not null,
+    started_at timestamptz not null,
+    meter_start integer not null,
+    stopped_at timestamptz,
+    meter_stop integer,
+    stop_reason text,
+    meter_last integer,
+    power_w double precision,
+    current_a double precision,
+    voltage_v double precision,
+    meter_at timestamptz,
+    unique (station_id, connector_id, id_tag, started_at, meter_start)
+  )`,
+  `create index if not exists transactions_open on transactions (station_id, connector_id) where stopped_at is null`,
+  `create table if not exists messages (
+    id serial primary key,
+    station_id text not null references stations(id) on delete cascade,
+    at timestamptz not null default now(),
+    direction text not null,
+    kind text not null,
+    action text,
+    payload text not null
+  )`,
+  // Po usunięciu karty historia i raporty nadal pokazują, kto ładował.
+  `alter table transactions add column if not exists deleted_card_label text`,
+  `create index if not exists messages_station on messages (station_id, id)`,
+];
+
+/** Bez adresu bazy dane trafiają do katalogu `dataDir`, a bez katalogu tylko do pamięci (testy). */
+export async function openDb(url: string | undefined, dataDir?: string): Promise<Db> {
+  let db: Db;
+  if (url) {
+    const { default: pg } = await import("pg");
+    const pool = new pg.Pool({ connectionString: url, max: 5 });
+    pool.on("error", (err) => console.error("Błąd połączenia z bazą:", err.message));
+    db = {
+      query: async (sql, params) => (await pool.query(sql, params)).rows,
+      close: () => pool.end(),
+    };
+  } else {
+    const { PGlite } = await import("@electric-sql/pglite");
+    if (dataDir) mkdirSync(dataDir, { recursive: true });
+    const lite = await PGlite.create(dataDir ?? "memory://");
+    db = {
+      query: async <T>(sql: string, params?: unknown[]) => (await lite.query<T>(sql, params)).rows,
+      close: () => lite.close(),
+    };
+  }
+  for (const statement of SCHEMA) await db.query(statement);
+  return db;
+}

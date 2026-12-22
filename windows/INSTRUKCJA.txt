@@ -1,0 +1,41 @@
+PORTAL WALLBOXÓW NA WINDOWS (wersja testowa)
+
+URUCHOMIENIE
+1. Kliknij plik ZIP prawym przyciskiem i wybierz "Wyodrębnij wszystkie".
+2. W wypakowanym folderze kliknij dwukrotnie "Uruchom-portal.bat".
+   Jeśli Windows pokaże ostrzeżenie "System Windows ochronił ten komputer",
+   kliknij "Więcej informacji", a potem "Uruchom mimo to".
+3. Gdy zapora Windows zapyta o dostęp dla Node.js, zaznacz sieci prywatne
+   i kliknij "Zezwól". Bez tego wallbox nie połączy się z komputerem.
+4. Portal otworzy się w przeglądarce. Hasło jest w czarnym oknie.
+   Nie zamykaj tego okna, bo portal się wyłączy.
+
+PODŁĄCZENIE TELTOCHARGE
+1. Komputer i wallbox muszą być w tej samej sieci Wi-Fi (nie w sieci dla gości).
+2. W aplikacji Teltonika otwórz ustawienia OCPP i wpisz:
+   - adres serwera: "Adres dla wallboxa" z czarnego okna,
+     na przykład ws://192.168.1.20:3000/ocpp/ (z ukośnikiem na końcu),
+   - Charge point ID: numer seryjny stacji.
+   Zapisz obecne ustawienia, zanim je zmienisz, żeby móc do nich wrócić.
+3. Włącz OCPP, zapisz i zrestartuj stację.
+4. W portalu pojawi się "Nowe stacje próbują się połączyć".
+   Kliknij "Dodaj tę stację" i poczekaj na ponowne połączenie.
+
+GDY STACJA SIĘ NIE POJAWIA
+- Otwórz adres http://<ten sam adres IP>:3000 w telefonie podłączonym do tego
+  samego Wi-Fi. Jeśli portal się nie otwiera, blokuje go zapora Windows
+  albo router. W ustawieniach Windows ustaw tę sieć Wi-Fi jako prywatną.
+- Jeśli w telefonie działa, sprawdź adres i ID w aplikacji Teltonika.
+- Adres IP komputera może się zmienić po restarcie. Porównaj go z czarnym oknem.
+- Wyłącz usypianie komputera na czas testu.
+
+Dane i hasło są w folderze "data". Jego usunięcie czyści portal.
+
+AKTUALIZACJA DO NOWEJ WERSJI
+1. Zamknij czarne okno starego portalu.
+2. Wypakuj nowy ZIP do nowego folderu.
+3. Skopiuj folder "data" ze starego folderu portalu do nowego,
+   obok pliku "Uruchom-portal.bat". Są w nim stacje, karty, sesje i hasło.
+4. Uruchom "Uruchom-portal.bat" z nowego folderu. Jeśli zapora zapyta
+   ponownie, zezwól na dostęp. W wallboxie niczego nie zmieniaj.
+Stary folder zostaw jako kopię zapasową, dopóki nie sprawdzisz nowej wersji.

@@ -1,0 +1,84 @@
+# Portal wallboxów
+
+Portal operatora i serwer OCPP 1.6J w jednej aplikacji. To wersja testowa.
+
+Co potrafi:
+
+- pokazuje na żywo status stacji, moc i energię,
+- autoryzuje i zatrzymuje ładowanie z przeglądarki,
+- autoryzuje ładowanie kartami RFID (dodawanie, blokowanie, wykrywanie nieznanych kart),
+- zapisuje historię sesji i dziennik wszystkich komunikatów OCPP,
+- tworzy raport kWh na osobę za wybrany okres i zapisuje go do arkusza Excel,
+- odczytuje i zmienia ustawienia OCPP stacji,
+- ma wbudowany symulator stacji.
+
+## Uruchomienie na komputerze
+
+Potrzebny jest Node.js 22.18 lub nowszy. Bazy danych nie trzeba instalować.
+
+```
+npm install
+npm run demo
+```
+
+Adres portalu i hasło pojawią się w terminalu. Dane i hasło są w katalogu `data/`. W terminalu jest też adres dla wallboxa w tej samej sieci Wi-Fi.
+
+Na Windows bez instalowania Node.js: paczka z katalogiem `windows/` i plikiem `node.exe` w głównym folderze. Zobacz `windows/INSTRUKCJA.txt`.
+
+## Uruchomienie na Render
+
+1. W [panelu Render](https://dashboard.render.com) wybierz **New > Blueprint** i wskaż to repozytorium. Plik `render.yaml` tworzy aplikację i bazę w darmowym planie.
+2. Hasło do portalu znajdziesz w ustawieniach usługi `wallbox-portal`, w zakładce **Environment**, pod nazwą `ADMIN_PASSWORD`.
+
+Ograniczenia darmowego planu: baza wygasa po 30 dniach od utworzenia, nie ma kopii zapasowych, a aplikacja zasypia po 15 minutach bez ruchu i budzi się około minuty. Podłączona stacja wysyła Heartbeat co 5 minut, co powinno utrzymać aplikację aktywną.
+
+## Podłączenie TeltoCharge
+
+1. W aplikacji Teltonika otwórz ustawienia OCPP.
+2. Wpisz adres serwera: `wss://<adres-aplikacji>.onrender.com/ocpp/`. Znak `/` na końcu jest wymagany.
+3. Jako Charge point ID wpisz numer seryjny stacji.
+4. Włącz OCPP, zapisz i zrestartuj stację.
+5. W portalu pojawi się „Nowe stacje próbują się połączyć”. Kliknij **Dodaj tę stację**. Stacja połączy się przy następnej próbie.
+
+### Scenariusz testu
+
+1. Podłącz auto i kliknij **Autoryzuj ładowanie**. Sprawdź energię i moc, a potem kliknij **Zatrzymaj ładowanie**.
+2. Bez odłączania kabla spróbuj ponownie. Firmware 1.14.5 [odmawiał w tej sytuacji](https://community.teltonika.lt/t/re-starting-charging-via-ocpp-fails/13750). Pomaga odłączenie kabla, restart stacji albo nowszy firmware.
+3. Przyłóż kartę, dodaj ją w portalu i przyłóż ponownie. Potem zablokuj kartę i sprawdź odmowę.
+4. Wyłącz na chwilę Wi-Fi w trakcie ładowania i sprawdź, czy sesja ma na końcu poprawną energię.
+
+### Gdy coś nie działa
+
+| Objaw | Co sprawdzić |
+| --- | --- |
+| Stacji nie ma w portalu | Internet w stacji, `/` na końcu adresu, `wss://` na początku. Jeśli to nie pomaga, stacja może nie ufać certyfikatowi serwera |
+| Widać energię, ale nie moc | W ustawieniach OCPP stacji sprawdź `MeterValuesSampledData` |
+| Ładowanie rusza bez autoryzacji | W ustawieniach OCPP stacji sprawdź `PlugAndChargeNoAuth` |
+| Cokolwiek innego | Dziennik komunikatów w szczegółach stacji |
+
+## Zmienne środowiskowe
+
+| Nazwa | Znaczenie |
+| --- | --- |
+| `ADMIN_PASSWORD` | Hasło operatora. Wymagane poza trybem demo |
+| `SESSION_SECRET` | Klucz podpisujący sesje logowania. Bez niego restart wylogowuje operatora |
+| `DATABASE_URL` | Adres PostgreSQL. Bez niego dane są zapisywane w `data/` |
+| `SIMULATOR` | `true` włącza wirtualną stację |
+| `PORT` | Port HTTP, domyślnie 3000 |
+
+## Testy
+
+```
+npm run typecheck
+npm test
+```
+
+`TEST_DATABASE_URL` uruchamia te same testy na pustej bazie PostgreSQL.
+
+Osobny symulator w terminalu: `npm run simulator -- ws://localhost:3000/ocpp/ TEST-1`.
+
+## Przed użyciem produkcyjnym
+
+- Hasło dla każdej stacji. Bez niego połączy się każdy, kto zna jej ID.
+- Osobne konta operatorów zamiast jednego hasła.
+- Płatny hosting i baza z kopiami zapasowymi.

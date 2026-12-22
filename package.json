@@ -1,0 +1,31 @@
+{
+  "name": "wallbox-portal",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Portal operatora i serwer OCPP 1.6J do zarządzania wallboxami",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "demo": "node --env-file-if-exists=.env src/main.ts --demo",
+    "simulator": "node src/simulator-cli.ts",
+    "typecheck": "tsc",
+    "test": "node --test \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.4",
+    "express": "^5.3.0",
+    "pg": "^8.23.1",
+    "write-excel-file": "^4.1.21",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.1.2"
+  }
+}

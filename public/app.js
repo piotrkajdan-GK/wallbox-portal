@@ -1,0 +1,429 @@
+const $ = (id) => document.getElementById(id);
+const main = $("main");
+const dialog = $("dialog");
+
+let state;
+let events;
+let simulatorCard = "";
+
+// --- Pomocnicze ---
+
+/** Buduje element. Tekst trafia do DOM jako tekst, więc dane ze stacji nie wykonają kodu. */
+function h(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value === undefined || value === false) continue;
+    if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    else el.setAttribute(key, value === true ? "" : value);
+  }
+  el.append(...children.flat().filter((c) => c !== undefined && c !== null && c !== false));
+  return el;
+}
+
+async function api(path, method = "GET", body) {
+  const res = await fetch(`/api${path}`, {
+    method,
+    headers: body && { "Content-Type": "application/json" },
+    body: body && JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== "/login") showLogin();
+  if (!res.ok) throw new Error(data.error ?? `Błąd ${res.status}`);
+  return data;
+}
+
+let toastTimer;
+function toast(message) {
+  $("toast").textContent = message;
+  $("toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ($("toast").hidden = true), 6000);
+}
+
+/** Przycisk, który blokuje się na czas pracy i pokazuje błąd. */
+function action(label, run, props = {}) {
+  return h("button", { type: "button", ...props, onclick: async (e) => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      const message = await run();
+      if (message) toast(message);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      button.disabled = false;
+    }
+  } }, label);
+}
+
+function openForm({ title, fields, submit, onsubmit }) {
+  const error = h("p", { class: "error", role: "alert" });
+  const form = h("form", { onsubmit: async (e) => {
+    e.preventDefault();
+    try {
+      const message = await onsubmit(Object.fromEntries(new FormData(form)));
+      dialog.close();
+      if (message) toast(message);
+    } catch (err) {
+      error.textContent = err.message;
+    }
+  } },
+    h("h2", {}, title),
+    fields.map((f) => h("label", {}, f.label, h("input", { name: f.name, value: f.value ?? "", required: f.required, maxlength: f.max, autocomplete: "off" }), f.hint && h("span", { class: "hint" }, f.hint))),
+    error,
+    h("div", { class: "actions" }, h("button", { class: "primary" }, submit), h("button", { type: "button", onclick: () => dialog.close() }, "Anuluj")),
+  );
+  dialog.replaceChildren(form);
+  dialog.showModal();
+}
+
+const number = (value, digits = 0) => value.toLocaleString("pl-PL", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const dateTime = (value) => (value ? new Date(value).toLocaleString("pl-PL", { dateStyle: "short", timeStyle: "medium" }) : "–");
+const energy = (t) => {
+  const end = t.meter_stop ?? t.meter_last;
+  return end === null ? "–" : `${number((end - t.meter_start) / 1000, 2)} kWh`;
+};
+function duration(from, to) {
+  const minutes = Math.max(0, Math.floor((new Date(to ?? Date.now()) - new Date(from)) / 60000));
+  return minutes >= 60 ? `${Math.floor(minutes / 60)} h ${minutes % 60} min` : `${minutes} min`;
+}
+const who = (t) => (t.source === "portal" ? "Operator (portal)" : t.card_label ? `Karta: ${t.card_label}` : `Karta ${t.id_tag}`);
+
+const STATUS = {
+  Available: ["Wolna", "free"],
+  Preparing: ["Auto podłączone, czeka na autoryzację", "waiting"],
+  Charging: ["Ładuje", "charging"],
+  SuspendedEV: ["Auto wstrzymało ładowanie", "charging"],
+  SuspendedEVSE: ["Stacja wstrzymała ładowanie", "waiting"],
+  Finishing: ["Zakończono, odłącz kabel", "waiting"],
+  Reserved: ["Zarezerwowana", "waiting"],
+  Unavailable: ["Niedostępna", "off"],
+  Faulted: ["Awaria", "fault"],
+};
+const STOP_REASON = {
+  Remote: "Zatrzymane z portalu", Local: "Zatrzymane przy stacji", EVDisconnected: "Odłączono auto", DeAuthorized: "Brak autoryzacji",
+  Lost: "Utracono dane o końcu", PowerLoss: "Brak zasilania", SoftReset: "Restart stacji", HardReset: "Restart stacji",
+  Reboot: "Restart stacji", EmergencyStop: "Zatrzymanie awaryjne", UnlockCommand: "Odblokowano gniazdo", Other: "Inny powód",
+};
+const AUTH = { Blocked: "Karta zablokowana", Invalid: "Brak autoryzacji" };
+
+// --- Stacje ---
+
+function connectorRow(station, connector) {
+  const tx = station.transactions.find((t) => t.connector_id === connector.connector_id);
+  const [label, tone] = !station.online ? ["Brak połączenia", "off"] : (STATUS[connector.status] ?? ["Czeka na pierwszy status", "off"]);
+  const start = async () => {
+    const { status } = await api(`/stations/${encodeURIComponent(station.id)}/start`, "POST", { connectorId: connector.connector_id });
+    if (status === "Accepted") return connector.status === "Available" ? "Autoryzacja przyjęta. Podłącz auto, aby zacząć ładowanie." : "Autoryzacja przyjęta. Ładowanie zaraz ruszy.";
+    return connector.status === "Finishing" ? "Stacja odmówiła. Odłącz i podłącz kabel albo zrestartuj stację, a potem spróbuj ponownie." : `Stacja odmówiła startu (${status}).`;
+  };
+  const stop = async () => {
+    const { status } = await api(`/stations/${encodeURIComponent(station.id)}/stop`, "POST", { transactionId: tx.id });
+    return status === "Accepted" ? "Stacja kończy ładowanie." : `Stacja odmówiła zatrzymania (${status}).`;
+  };
+  const key = `${station.id}-${connector.connector_id}`;
+  return h("div", { class: "connector" },
+    h("div", {},
+      h("p", { class: `status s-${tone}` }, station.connectors.length > 2 ? `Złącze ${connector.connector_id}: ${label}` : label),
+      connector.error_code && h("p", { class: "error" }, `Błąd: ${connector.error_code}${connector.info ? ` (${connector.info})` : ""}`),
+      tx && h("p", { class: "hint" }, `${who(tx)}, od ${dateTime(tx.started_at)}`),
+    ),
+    tx && h("dl", { class: "figures" },
+      [["Energia", energy(tx)], ["Moc", tx.power_w === null ? "–" : `${number(tx.power_w / 1000, 1)} kW`], ["Czas", duration(tx.started_at)]]
+        .map(([dt, dd]) => h("div", {}, h("dt", {}, dt), h("dd", {}, dd)))),
+    tx
+      ? action("Zatrzymaj ładowanie", stop, { class: "danger", disabled: !station.online, id: `stop-${key}` })
+      : action("Autoryzuj ładowanie", start, { class: "primary", disabled: !station.online || ["Unavailable", "Faulted"].includes(connector.status), id: `start-${key}` }),
+  );
+}
+
+function connectorRows(station) {
+  const real = station.connectors.filter((c) => c.connector_id > 0);
+  return (real.length ? real : [{ connector_id: 1 }]).map((c) => connectorRow(station, c));
+}
+
+function simulatorControls() {
+  const sim = state.simulator;
+  const options = [...state.cards.map((c) => [c.id_tag, `${c.label}${c.blocked ? " (zablokowana)" : ""}`]), ["04NIEZNANA01", "Nieznana karta"]];
+  if (!options.some(([id]) => id === simulatorCard)) simulatorCard = options[0][0];
+  const select = h("select", { id: "sim-card", "aria-label": "Karta do przyłożenia", onchange: (e) => (simulatorCard = e.target.value) },
+    options.map(([id, label]) => h("option", { value: id, selected: id === simulatorCard }, label)));
+  const outcome = { Accepted: "Karta przyjęta.", Stopped: "Karta zakończyła ładowanie.", Blocked: "Odmowa: karta jest zablokowana.", Invalid: "Odmowa: tej karty nie ma na liście.", Ignored: "Trwa ładowanie rozpoczęte inaczej, więc ta karta go nie zakończy." };
+  return h("div", { class: "connector" },
+    h("p", { class: "hint" }, "Symulator: zagraj rolę kierowcy"),
+    h("div", { class: "actions" },
+      sim.plugged
+        ? action("Odłącz auto", () => api("/simulator/unplug", "POST").then(() => {}), { id: "sim-plug" })
+        : action("Podłącz auto", () => api("/simulator/plug", "POST").then(() => {}), { id: "sim-plug" }),
+      h("div", {}, select),
+      action("Przyłóż kartę", async () => outcome[(await api("/simulator/tap", "POST", { idTag: simulatorCard })).status], { id: "sim-tap" }),
+    ));
+}
+
+const addStation = (id = "") => openForm({
+  title: "Dodaj stację",
+  submit: "Dodaj stację",
+  fields: [
+    { name: "id", label: "ID stacji (Charge point ID)", value: id, required: true, max: 64, hint: "Zwykle numer seryjny. Musi być taki sam jak w ustawieniach wallboxa." },
+    { name: "name", label: "Nazwa", max: 80, hint: "Na przykład miejsce, w którym stoi." },
+    { name: "password", label: "Hasło stacji (opcjonalne)", max: 40, hint: "Wpisz tylko, jeśli to samo hasło jest ustawione w wallboxie. Od 32 do 40 znaków." },
+  ],
+  onsubmit: async (values) => {
+    await api("/stations", "POST", values);
+    return "Stacja dodana. Połączy się przy najbliższej próbie.";
+  },
+});
+
+const addCard = (idTag = "") => openForm({
+  title: "Dodaj kartę RFID",
+  submit: "Dodaj kartę",
+  fields: [
+    { name: "idTag", label: "Numer karty", value: idTag, required: true, max: 20, hint: "Nie znasz numeru? Przyłóż kartę do stacji, a numer pojawi się w portalu." },
+    { name: "label", label: "Nazwa", required: true, max: 80, hint: "Na przykład imię kierowcy albo numer auta." },
+  ],
+  onsubmit: async (values) => {
+    await api("/cards", "POST", values);
+    return "Karta dodana. Można nią od razu ładować.";
+  },
+});
+
+function unknownCardsPanel() {
+  return state.unknownCards.length > 0 && h("section", { class: "panel notice" },
+    h("h2", {}, "Nieznane karty"),
+    h("div", { class: "rows" }, state.unknownCards.map((c) => h("div", { class: "bar" },
+      h("div", {}, h("p", { class: "code" }, c.id_tag), h("p", { class: "hint" }, `${c.station_name}, ${dateTime(c.seen_at)}`)),
+      h("div", { class: "actions" },
+        action("Dodaj kartę", () => addCard(c.id_tag), { id: `add-${c.id_tag}` }),
+        action("Pomiń", () => api(`/unknown-cards/${encodeURIComponent(c.id_tag)}`, "DELETE").then(() => {}), { class: "quiet" }))))));
+}
+
+function stationsPage() {
+  return [
+    h("div", { class: "bar" }, h("h1", {}, "Stacje"), action("Dodaj stację", () => addStation(), { id: "add-station" })),
+    state.unknownStations.length > 0 && h("section", { class: "panel notice" },
+      h("h2", {}, "Nowe stacje próbują się połączyć"),
+      h("div", { class: "rows" }, state.unknownStations.map((s) => h("div", { class: "bar" },
+        h("div", {}, h("p", { class: "code" }, s.id), h("p", { class: "hint" }, `Ostatnia próba: ${dateTime(s.at)}`)),
+        action("Dodaj tę stację", () => addStation(s.id)))))),
+    unknownCardsPanel(),
+    state.stations.map((s) => h("section", { class: "panel" },
+      h("div", { class: "bar" },
+        h("div", {}, h("h2", {}, s.name), h("p", { class: "hint" }, [s.id, s.vendor, s.model].filter(Boolean).join(", "))),
+        h("a", { href: `#stacja/${encodeURIComponent(s.id)}` }, "Szczegóły")),
+      connectorRows(s),
+      state.simulator?.stationId === s.id && simulatorControls())),
+    state.stations.length === 0 && h("p", { class: "empty" }, "Nie ma jeszcze żadnej stacji. Wpisz w wallboxie adres serwera podany niżej, a stacja sama się tu zgłosi."),
+    h("section", { class: "panel" },
+      h("h2", {}, "Jak podłączyć wallbox"),
+      h("dl", { class: "facts" },
+        h("dt", {}, "Adres serwera OCPP"), h("dd", { class: "code" }, state.ocppUrls.map((url) => h("div", {}, url))),
+        h("dt", {}, "Charge point ID"), h("dd", {}, "Numer seryjny stacji")),
+      h("p", { class: "hint" }, state.ocppUrls.length > 1 ? "Komputer ma kilka adresów. Wybierz ten z sieci, w której jest wallbox. Znak „/” na końcu jest wymagany." : "Adres musi kończyć się znakiem „/”.")),
+  ];
+}
+
+// --- Szczegóły stacji ---
+
+async function stationPage(id) {
+  const station = state.stations.find((s) => s.id === id);
+  if (!station) return [h("p", {}, "Nie ma takiej stacji. ", h("a", { href: "#stacje" }, "Wróć do listy"))];
+  const path = `/stations/${encodeURIComponent(id)}`;
+  const messages = await api(`${path}/messages`);
+
+  const rename = () => openForm({ title: "Zmień nazwę", submit: "Zapisz", fields: [{ name: "name", label: "Nazwa", value: station.name, required: true, max: 80 }], onsubmit: (v) => api(path, "PATCH", v).then(() => "Zapisano nazwę.") });
+  const password = () => openForm({ title: "Hasło stacji", submit: "Zapisz hasło", fields: [{ name: "password", label: "Nowe hasło", max: 40, hint: "Od 32 do 40 znaków, takie samo jak AuthorizationKey w wallboxie. Puste pole wyłącza hasło." }], onsubmit: (v) => api(path, "PATCH", v).then(() => "Zapisano. Stacja połączy się ponownie.") });
+  const remove = async () => {
+    if (!confirm(`Usunąć stację ${station.name}?`)) return;
+    await api(path, "DELETE");
+    location.hash = "#stacje";
+    return "Stacja usunięta.";
+  };
+  const reset = async () => {
+    if (!confirm("Zrestartować stację? Trwające ładowanie zostanie przerwane.")) return;
+    return (await api(`${path}/reset`, "POST")).status === "Accepted" ? "Stacja restartuje się." : "Stacja odmówiła restartu.";
+  };
+
+  return [
+    h("div", { class: "bar" }, h("div", {}, h("a", { href: "#stacje" }, "← Stacje"), h("h1", {}, station.name)),
+      h("div", { class: "actions" }, action("Zmień nazwę", rename), action("Hasło stacji", password), action("Restart", reset, { disabled: !station.online }), action("Usuń", remove, { class: "danger" }))),
+    h("section", { class: "panel" },
+      h("dl", { class: "facts" }, [
+        ["ID", station.id], ["Model", [station.vendor, station.model].filter(Boolean).join(" ") || "–"], ["Firmware", station.firmware ?? "–"], ["Numer seryjny", station.serial ?? "–"],
+        ["Ostatni start", dateTime(station.booted_at)], ["Ostatni kontakt", dateTime(station.last_seen_at)], ["Hasło", station.has_password ? "Ustawione" : "Brak: połączy się każdy, kto zna ID stacji"],
+      ].flatMap(([dt, dd]) => [h("dt", {}, dt), h("dd", {}, dd)])),
+      connectorRows(station)),
+    h("section", { class: "panel" },
+      h("div", { class: "bar" }, h("h2", {}, "Ustawienia OCPP"), action("Pokaż ustawienia", () => openConfig(path), { disabled: !station.online, id: "config" })),
+      h("p", { class: "hint" }, "Lista ustawień jest pobierana prosto ze stacji.")),
+    h("section", { class: "panel" },
+      h("h2", {}, "Dziennik komunikatów"),
+      messages.length === 0 ? h("p", { class: "empty" }, "Stacja nie wysłała jeszcze żadnego komunikatu.")
+        : h("div", { class: "scroll" }, h("table", { class: "log" },
+          h("thead", {}, h("tr", {}, ["Czas", "Kierunek", "Komunikat", "Treść"].map((t) => h("th", {}, t)))),
+          h("tbody", {}, messages.map((m) => h("tr", {},
+            h("td", { class: "nowrap" }, dateTime(m.at)),
+            h("td", { class: "nowrap" }, m.direction === "in" ? "od stacji" : "do stacji"),
+            h("td", { class: m.kind === "error" ? "error" : "" }, `${m.action ?? "?"}${{ call: "", result: " (odpowiedź)", error: " (błąd)" }[m.kind]}`),
+            h("td", { class: "code" }, m.payload))))))),
+  ];
+}
+
+async function openConfig(path) {
+  const keys = await api(`${path}/config`);
+  const edit = (k) => openForm({
+    title: k.key, submit: "Wyślij do stacji", fields: [{ name: "value", label: "Wartość", value: k.value, max: 500 }],
+    onsubmit: async ({ value }) => {
+      const { status } = await api(`${path}/config`, "POST", { key: k.key, value });
+      if (status === "Rejected" || status === "NotSupported") throw new Error(`Stacja odrzuciła zmianę (${status}).`);
+      return status === "RebootRequired" ? "Zapisano. Zmiana zadziała po restarcie stacji." : "Stacja zapisała ustawienie.";
+    },
+  });
+  dialog.replaceChildren(h("div", { class: "rows" },
+    h("div", { class: "bar" }, h("h2", {}, "Ustawienia OCPP"), h("button", { type: "button", onclick: () => dialog.close() }, "Zamknij")),
+    keys.map((k) => h("div", { class: "bar" }, h("div", {}, h("p", {}, k.key), h("p", { class: "hint code" }, k.value || "(puste)")), !k.readonly && action("Zmień", () => { dialog.close(); edit(k); })))));
+  dialog.showModal();
+}
+
+// --- Sesje i karty ---
+
+async function sessionsPage() {
+  const list = await api("/transactions");
+  return [
+    h("h1", {}, "Sesje ładowania"),
+    h("section", { class: "panel" }, list.length === 0 ? h("p", { class: "empty" }, "Nie było jeszcze żadnego ładowania.")
+      : h("div", { class: "scroll" }, h("table", {},
+        h("thead", {}, h("tr", {}, h("th", {}, "Początek"), h("th", {}, "Stacja"), h("th", {}, "Autoryzacja"), h("th", { class: "num" }, "Czas"), h("th", { class: "num" }, "Energia"), h("th", {}, "Wynik"))),
+        h("tbody", {}, list.map((t) => h("tr", {},
+          h("td", { class: "nowrap" }, dateTime(t.started_at)), h("td", {}, t.station_name), h("td", {}, who(t)),
+          h("td", { class: "num" }, duration(t.started_at, t.stopped_at)), h("td", { class: "num" }, energy(t)),
+          h("td", {}, AUTH[t.auth_status] ? h("span", { class: "error" }, AUTH[t.auth_status]) : t.stopped_at ? (STOP_REASON[t.stop_reason] ?? t.stop_reason) : "Trwa")))))))
+  ];
+}
+
+const isoDay = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+const monthRange = (offset) => {
+  const now = new Date();
+  return { from: isoDay(new Date(now.getFullYear(), now.getMonth() + offset, 1)), to: isoDay(new Date(now.getFullYear(), now.getMonth() + offset + 1, 0)) };
+};
+let range = monthRange(0);
+
+async function reportPage() {
+  const field = (name, label) => h("label", {}, label, h("input", { type: "date", id: `report-${name}`, value: range[name], required: true, onchange: (e) => {
+    if (!e.target.value) return;
+    range = { ...range, [name]: e.target.value };
+    render(true);
+  } }));
+  const preset = (label, offset) => h("button", { type: "button", id: `month${offset}`, onclick: () => { range = monthRange(offset); render(true); } }, label);
+  const form = h("div", { class: "actions period" }, field("from", "Od"), field("to", "Do (włącznie)"), preset("Ten miesiąc", 0), preset("Poprzedni miesiąc", -1));
+  const page = (...content) => [h("h1", {}, "Raport"), h("section", { class: "panel" }, form, ...content)];
+  if (range.from > range.to) return page(h("p", { class: "error" }, "Data „Od” musi być wcześniejsza niż „Do”."));
+
+  const [y, m, d] = range.to.split("-").map(Number);
+  const query = new URLSearchParams({
+    from: new Date(`${range.from}T00:00`).toISOString(),
+    to: new Date(y, m - 1, d + 1).toISOString(),
+    tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  });
+  const report = await api(`/report?${query}`);
+  if (!report.sessions) return page(h("p", { class: "empty" }, "W tym okresie nikt nie ładował."));
+  const kwh = (wh) => number(wh / 1000, 2);
+  return page(
+    h("div", { class: "scroll" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Kto"), h("th", {}, "Numer karty"), h("th", { class: "num" }, "Ładowania"), h("th", { class: "num" }, "Energia (kWh)"))),
+      h("tbody", {}, report.people.map((p) => h("tr", {}, h("td", {}, p.who), h("td", { class: "code" }, p.cards.join(", ") || "–"), h("td", { class: "num" }, p.sessions), h("td", { class: "num" }, kwh(p.energyWh))))),
+      h("tfoot", {}, h("tr", {}, h("th", {}, "Razem"), h("th", {}), h("th", { class: "num" }, report.sessions), h("th", { class: "num" }, kwh(report.energyWh)))))),
+    h("div", { class: "bar" },
+      h("p", { class: "hint" }, "Arkusz zawiera też listę wszystkich ładowań. Ładowanie liczy się do dnia, w którym się zaczęło."),
+      h("a", { class: "button", href: `/api/report.xlsx?${query}`, download: "" }, "Pobierz arkusz Excel")));
+}
+
+function cardsPage() {
+  const row = (c) => {
+    const path = `/cards/${encodeURIComponent(c.id_tag)}`;
+    return h("div", { class: "bar" },
+      h("div", {}, h("p", {}, c.label), h("p", { class: "hint code" }, c.id_tag)),
+      h("div", { class: "actions" },
+        h("span", { class: `status ${c.blocked ? "s-fault" : "s-free"}` }, c.blocked ? "Zablokowana" : "Aktywna"),
+        action(c.blocked ? "Odblokuj" : "Zablokuj", () => api(path, "PATCH", { blocked: !c.blocked }).then(() => {}), { id: `block-${c.id_tag}` }),
+        action("Usuń", async () => { if (confirm(`Usunąć kartę ${c.label}?`)) await api(path, "DELETE"); }, { class: "quiet" })));
+  };
+  return [
+    h("div", { class: "bar" }, h("h1", {}, "Karty RFID"), action("Dodaj kartę", () => addCard(), { id: "add-card" })),
+    unknownCardsPanel(),
+    h("section", { class: "panel" },
+      state.cards.length ? h("div", { class: "rows" }, state.cards.map(row)) : h("p", { class: "empty" }, "Nie ma jeszcze żadnej karty. Przyłóż kartę do stacji, a pojawi się tutaj do dodania.")),
+  ];
+}
+
+// --- Widok ---
+
+let renderId = 0;
+async function render(force) {
+  if (!state) return;
+  // Odświeżenie w tle nie może przerwać wpisywania daty.
+  if (force !== true && document.activeElement?.type === "date" && location.hash === "#raport") return;
+  const current = ++renderId;
+  const [page, param = ""] = (location.hash.slice(1) || "stacje").split("/");
+  try {
+    const content = page === "sesje" ? await sessionsPage() : page === "raport" ? await reportPage() : page === "karty" ? cardsPage() : page === "stacja" ? await stationPage(decodeURIComponent(param)) : stationsPage();
+    if (current !== renderId || !state) return;
+    const focused = document.activeElement?.id;
+    main.replaceChildren(...content.flat().filter(Boolean));
+    if (focused && !dialog.open) $(focused)?.focus();
+    for (const link of document.querySelectorAll("nav a")) {
+      if (link.hash === `#${page === "stacja" ? "stacje" : page}`) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function refresh() {
+  try {
+    state = await api("/state");
+  } catch (err) {
+    if (state) toast(`Nie udało się odświeżyć danych. ${err.message}`);
+    return;
+  }
+  $("top").hidden = false;
+  if (!events) {
+    events = new EventSource("/api/events");
+    events.onmessage = refresh;
+    let dropped = false;
+    events.onerror = () => (dropped = true);
+    events.onopen = () => { if (dropped) refresh(); dropped = false; };
+  }
+  await render();
+}
+
+function showLogin() {
+  state = undefined;
+  events?.close();
+  events = undefined;
+  if (dialog.open) dialog.close();
+  $("top").hidden = true;
+  if ($("password")) return;
+  const error = h("p", { class: "error", role: "alert" });
+  const input = h("input", { id: "password", type: "password", name: "password", required: true, autocomplete: "current-password" });
+  main.replaceChildren(h("form", { class: "panel login", onsubmit: async (e) => {
+    e.preventDefault();
+    try {
+      await api("/login", "POST", { password: input.value });
+      await refresh();
+    } catch (err) {
+      error.textContent = err.message;
+    }
+  } },
+    h("picture", {}, h("source", { srcset: "/brand/logo-white.png", media: "(prefers-color-scheme: dark)" }), h("img", { src: "/brand/logo.png", alt: "Greenkick" })),
+    h("h1", {}, "Portal wallboxów"), h("label", {}, "Hasło operatora", input), error, h("button", { class: "primary" }, "Zaloguj się")));
+  input.focus();
+}
+
+$("logout").addEventListener("click", async () => {
+  await api("/logout", "POST").catch(() => {});
+  showLogin();
+});
+addEventListener("hashchange", () => render(true));
+setInterval(() => { if (state && !dialog.open) render(); }, 30_000);
+refresh();
