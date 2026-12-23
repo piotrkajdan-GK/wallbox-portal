@@ -1,0 +1,90 @@
+# Portal na własnym serwerze. Uruchamia go ./instaluj.sh, a hasła i domenę trzyma plik .env.
+name: wallbox-portal
+
+x-common: &common
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  # Jedyna usługa widoczna z internetu. Sama pobiera i odnawia certyfikat.
+  caddy:
+    <<: *common
+    image: caddy:2-alpine
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN:?Uruchom ./instaluj.sh}
+      ACME_EMAIL: ${ACME_EMAIL:?Uruchom ./instaluj.sh}
+    volumes:
+      - ./serwer/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [front]
+    depends_on: [portal]
+
+  portal:
+    <<: *common
+    build: .
+    image: wallbox-portal
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    environment:
+      DATABASE_URL: postgres://portal:${DB_PASSWORD:?Uruchom ./instaluj.sh}@db:5432/portal
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Uruchom ./instaluj.sh}
+      SESSION_SECRET: ${SESSION_SECRET:?Uruchom ./instaluj.sh}
+      SIMULATOR: ${SIMULATOR:-false}
+    networks: [front, back]
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
+      interval: 30s
+      start_period: 30s
+      start_interval: 1s
+
+  db:
+    <<: *common
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: portal
+      POSTGRES_DB: portal
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes: ["db_data:/var/lib/postgresql"]
+    networks: [back]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "portal"]
+      interval: 10s
+      start_period: 60s
+      start_interval: 1s
+
+  # Kopia bazy przy starcie i potem co dobę, do katalogu ./kopie. Zostaje 30 dni.
+  backup:
+    <<: *common
+    image: postgres:18-alpine
+    init: true
+    entrypoint: ["/bin/sh", "/kopia.sh"]
+    environment:
+      PGHOST: db
+      PGUSER: portal
+      PGDATABASE: portal
+      PGPASSWORD: ${DB_PASSWORD}
+    volumes:
+      - ./serwer/kopia.sh:/kopia.sh:ro
+      - ./kopie:/kopie
+    networks: [back]
+    depends_on:
+      db: { condition: service_healthy }
+
+networks:
+  front:
+  # Baza nie ma dostępu do internetu ani internet do niej.
+  back:
+    internal: true
+
+volumes:
+  caddy_data:
+  caddy_config:
+  db_data:

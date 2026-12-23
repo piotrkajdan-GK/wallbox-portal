@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { openDb, type Db } from "../src/db.ts";
 import { lanAddresses } from "../src/lan.ts";
+import { detectOutlet } from "../src/outlet.ts";
 import { readMeter } from "../src/meter.ts";
 import { startServer } from "../src/server.ts";
 import { SimulatedStation } from "../src/simulator.ts";
@@ -42,9 +43,9 @@ const station = async (id: string) => (await api("/state")).body.stations.find((
 const cardId = async (tag: string, as = cookie) => (await api("/state", "GET", undefined, as)).body.cards.find((c: any) => c.id_tag === tag).id;
 const sessions = async (id: string) => (await api("/transactions")).body.filter((t: any) => t.station_id === id);
 
-async function connect(id: string, options: { password?: string; register?: boolean } = {}) {
+async function connect(id: string, options: { password?: string; register?: boolean; model?: string } = {}) {
   if (options.register !== false) assert.equal((await api("/stations", "POST", { id, password: options.password })).status, 201);
-  const sim = new SimulatedStation({ url: `ws://127.0.0.1:${server.port}/ocpp/`, id, password: options.password, speed: 3600, meterIntervalMs: 50, reconnectMs: 50 });
+  const sim = new SimulatedStation({ url: `ws://127.0.0.1:${server.port}/ocpp/`, id, password: options.password, ...(options.model && { model: options.model }), speed: 3600, meterIntervalMs: 50, reconnectMs: 50 });
   stations.push(sim);
   sim.connect();
   return sim;
@@ -344,7 +345,7 @@ test("właściciel nie ma dostępu do funkcji administratora", async () => {
     ["/organizations", "POST"], [`/organizations/${id}`, "PATCH"], [`/organizations/${id}`, "DELETE"], [`/organizations/${id}/stations`, "PUT"],
     [`/organizations/${id}/users`, "POST"], ["/users/1/password", "POST"], ["/users/1", "DELETE"], ["/cards/1/organization", "PUT"],
     ["/stations", "POST"], ["/stations/GUARD", "PATCH"], ["/stations/GUARD", "DELETE"], ["/stations/GUARD/reset", "POST"],
-    ["/stations/GUARD/config", "GET"], ["/stations/GUARD/config", "POST"], ["/stations/GUARD/messages", "GET"], ["/simulator/plug", "POST"],
+    ["/stations/GUARD/secure", "POST"], ["/audit", "GET"], ["/stations/GUARD/outlet", "PUT"], ["/stations/GUARD/config", "GET"], ["/stations/GUARD/config", "POST"], ["/stations/GUARD/messages", "GET"], ["/simulator/plug", "POST"],
   ];
   for (const [path, method] of forbidden) assert.equal((await api(path, method, method === "GET" ? undefined : {}, owner)).status, 403, `${method} ${path}`);
 });
@@ -389,4 +390,105 @@ test("wolne złącze zamyka osieroconą sesję", async () => {
   await sim.send("StartTransaction", { connectorId: 1, idTag: "X9", meterStart: 5, timestamp: new Date().toISOString() });
   await sim.send("StatusNotification", { connectorId: 1, status: "Available", errorCode: "NoError" });
   assert.equal((await sessions("ORPHAN"))[0].stop_reason, "Lost");
+});
+
+test("limit prądu: tylko w dół, działa od razu i wraca po restarcie stacji", async () => {
+  const sim = await connect("LIMIT");
+  await ready("LIMIT");
+  const put = (installerMaxA: unknown, limitA: unknown) => api("/stations/LIMIT/limit", "PUT", { installerMaxA, limitA });
+  assert.equal((await put(16, 17)).status, 400);
+  assert.equal((await put(16, 5)).status, 400);
+  assert.equal((await put("", 10)).status, 400);
+  assert.equal(sim.limitA, undefined);
+
+  await sim.plug();
+  await api("/stations/LIMIT/start", "POST", { connectorId: 1 });
+  await until(async () => (await station("LIMIT")).transactions[0]?.current_a > 15, "pełny prąd");
+  assert.deepEqual((await put(16, 10)).body, { limit_a: 10, limit_state: "applied" });
+  await until(async () => (await station("LIMIT")).transactions[0]?.current_a === 10, "prąd 10 A");
+
+  await api("/stations/LIMIT/reset", "POST");
+  await until(() => sim.limitA === undefined, "restart");
+  await until(() => sim.limitA === 10, "ponowiony limit");
+
+  assert.deepEqual((await put(16, "")).body, { limit_a: null, limit_state: null });
+  assert.equal(sim.limitA, undefined);
+});
+
+test("limit prądu ustawiony bez połączenia czeka na stację", async () => {
+  await api("/stations", "POST", { id: "LATER" });
+  assert.equal((await api("/stations/LATER/limit", "PUT", { installerMaxA: 32, limitA: 8 })).body.limit_state, "pending");
+  const sim = await connect("LATER", { register: false });
+  await until(async () => (await station("LATER")).limit_state === "applied", "limit");
+  assert.equal(sim.limitA, 8);
+});
+
+test("właściciel zmienia limit swojej stacji, ale nie granicę instalatora", async () => {
+  const sim = await connect("LIMIT-ORG");
+  await ready("LIMIT-ORG");
+  const o = await organization("Zeta", ["LIMIT-ORG"]);
+  const other = await organization("Eta", []);
+  const put = (body: unknown, as: string) => api("/stations/LIMIT-ORG/limit", "PUT", body, as);
+  assert.equal((await put({ limitA: 10 }, o.cookie)).status, 409); // brak granicy od administratora
+  assert.equal((await put({ installerMaxA: 16, limitA: null }, cookie)).status, 200);
+  assert.equal((await put({ limitA: 10 }, other.cookie)).status, 404);
+  assert.equal((await put({ installerMaxA: 32, limitA: 20 }, o.cookie)).status, 400);
+  assert.equal((await put({ installerMaxA: 32, limitA: 10 }, o.cookie)).body.limit_state, "applied");
+  assert.equal(sim.limitA, 10);
+  assert.equal((await station("LIMIT-ORG")).installer_max_a, 16);
+});
+
+test("gniazdo i kabel rozpoznane po kodzie modelu", () => {
+  for (const model of ["MEV22DREWNNT2", "mev22drewgnt2s", "MEV22DREWNNT2S", "EVC1200P4011"]) assert.equal(detectOutlet(model), "socket", model);
+  for (const model of ["MEV11DREWN6T2", "MEV22DREWG6T2", "MEV22DREW5T2", "EVC1210P1000"]) assert.equal(detectOutlet(model), "cable", model);
+  for (const model of [null, "", "TeltoCharge", "EVC16150"]) assert.equal(detectOutlet(model), undefined, String(model));
+});
+
+test("blokada kabla: zostaje po odłączeniu auta, wraca po resecie i daje się zwolnić", async () => {
+  const sim = await connect("KABEL", { model: "MEV22DREWNNT2" });
+  await ready("KABEL");
+  const o = await organization("Theta", ["KABEL"]);
+  const other = await organization("Jota", []);
+  const lock = (locked: unknown, as = o.cookie) => api("/stations/KABEL/cable-lock", "PUT", { locked }, as);
+  const unlock = (as = o.cookie) => api("/stations/KABEL/unlock", "POST", { connectorId: 1 }, as);
+  const charge = async () => {
+    await sim.plug();
+    await api("/stations/KABEL/start", "POST", { connectorId: 1 }, o.cookie);
+    await until(() => sim.status === "Charging", "ładowanie");
+  };
+  assert.equal(sim.config.get("UnlockConnectorOnEVSideDisconnect"), "1"); // bez decyzji portal nie zmienia ustawienia
+
+  assert.equal((await lock(true, other.cookie)).status, 404);
+  assert.equal((await unlock(other.cookie)).status, 404);
+  assert.deepEqual((await lock(true)).body, { cable_lock: true, cable_lock_state: "applied" });
+  assert.equal(sim.config.get("UnlockConnectorOnEVSideDisconnect"), "0");
+
+  await charge();
+  assert.equal((await unlock()).status, 409); // nie w trakcie ładowania
+  await sim.unplug();
+  assert.equal(sim.cableLocked, true);
+  assert.equal((await unlock()).body.status, "Unlocked");
+  assert.equal(sim.cableLocked, false);
+
+  // Stacja wróciła do ustawień fabrycznych: portal przywraca blokadę po starcie.
+  sim.config.set("UnlockConnectorOnEVSideDisconnect", "1");
+  sim.dropConnection();
+  await until(() => sim.config.get("UnlockConnectorOnEVSideDisconnect") === "0", "przywrócona blokada");
+
+  await lock(false);
+  await charge();
+  await sim.unplug();
+  assert.equal(sim.cableLocked, false);
+});
+
+test("blokada kabla tylko dla gniazda, a stacja bez tego ustawienia zgłasza odmowę", async () => {
+  const sim = await connect("RODZAJ");
+  await ready("RODZAJ");
+  const lock = () => api("/stations/RODZAJ/cable-lock", "PUT", { locked: true });
+  assert.equal((await lock()).status, 409);
+  await api("/stations/RODZAJ/outlet", "PUT", { outlet: "socket" });
+  sim.config.delete("UnlockConnectorOnEVSideDisconnect");
+  assert.equal((await lock()).body.cable_lock_state, "rejected");
+  await api("/stations/RODZAJ/outlet", "PUT", { outlet: "cable" });
+  assert.equal((await lock()).status, 409);
 });

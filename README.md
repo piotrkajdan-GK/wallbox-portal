@@ -33,6 +33,10 @@ Na Windows bez instalowania Node.js: paczka z katalogiem `windows/` i plikiem `n
 
 Ograniczenia darmowego planu: baza wygasa po 30 dniach od utworzenia, nie ma kopii zapasowych, a aplikacja zasypia po 15 minutach bez ruchu i budzi się około minuty. Podłączona stacja wysyła Heartbeat co 5 minut, co powinno utrzymać aplikację aktywną.
 
+## Uruchomienie na własnym serwerze
+
+Opis krok po kroku jest w pliku [INSTRUKCJA-SERWER.md](INSTRUKCJA-SERWER.md). Instalacja i każda aktualizacja to `sudo ./instaluj.sh`, a kopie i przenoszenie danych obsługuje `sudo ./portal.sh`.
+
 ## Podłączenie TeltoCharge
 
 1. W aplikacji Teltonika otwórz ustawienia OCPP.
@@ -61,12 +65,28 @@ Ograniczenia darmowego planu: baza wygasa po 30 dniach od utworzenia, nie ma kop
 
 Administrator loguje się loginem `admin` i hasłem `ADMIN_PASSWORD`. Tworzy organizacje, przydziela im stacje i zakłada konta właścicieli.
 
-Właściciel widzi tylko swoją organizację: status stacji, start i stop ładowania, karty RFID, historię i raport. Nie ma dostępu do ustawień stacji.
+Właściciel widzi tylko swoją organizację: status stacji, start i stop ładowania, limit prądu, blokada kabla, karty RFID, historię i raport. Nie ma dostępu do pozostałych ustawień stacji.
 
 - Stacja należy najwyżej do jednej organizacji.
 - Karta działa tylko na stacjach swojej organizacji. Karta bez organizacji działa tylko na stacjach bez organizacji.
 - Ten sam numer karty może być dodany w kilku organizacjach niezależnie.
 - Sesja zostaje w historii organizacji, do której stacja należała w chwili startu.
+
+## Limit prądu ładowania
+
+Limit z portalu ma działać tylko w dół. Administrator wpisuje przy stacji prąd ustawiony przez instalatora, a portal nie przyjmie wyższego limitu. Sam limit zmienia administrator albo właściciel organizacji. Portal ponawia limit po każdym starcie stacji.
+
+Limit jest wysyłany jako `ChargePointMaxProfile` na najwyższym poziomie stosu, bo [inne profile TeltoCharge przyjmuje, ale ich nie stosuje](https://community.teltonika.lt/t/teltocharge-evc16150-fw-v1-16-4-ocpp-txdefaultprofile-txprofile-accepted-but-not-applied/22369). Jeśli zmierzony prąd przekracza limit, portal pokazuje ostrzeżenie.
+
+Limit z portalu nie zastępuje zabezpieczeń ani DLM. Na forum Teltoniki [pracownik producenta pisze](https://community.teltonika.lt/t/power-limit-for-dynamic-load-balancing/13536), że OCPP ma pierwszeństwo przed ustawieniami lokalnymi, dlatego działanie DLM z włączonym OCPP trzeba sprawdzić na miejscu.
+
+## Blokada kabla w gnieździe
+
+Przy stacji z gniazdem administrator i właściciel mają suwak „Zostaw kabel zablokowany w gnieździe” oraz przycisk „Zwolnij kabel”. Suwak ustawia klucz OCPP `UnlockConnectorOnEVSideDisconnect`, a przycisk wysyła `UnlockConnector`.
+
+- Rygiel zamyka się dopiero przy ładowaniu, więc blokada zaczyna działać od następnej sesji. Po zwolnieniu kabla jest tak samo.
+- OCPP nie podaje, czy stacja ma gniazdo. Portal rozpoznaje kody modeli Morek i część kodów Teltoniki, a w pozostałych przypadkach wybiera administrator („Rodzaj stacji”).
+- [Morek](https://wiki.morek.eu/en/support/solutions/articles/204000076461-useful-ocpp-keys-for-smart-ac-charger) opisuje ten klucz dla modeli z gniazdem i zaleca restart po zmianie większości ustawień. Teltonika też ma go na liście, ale nie wiadomo, czy odpowiada opcji „Cable lock” z jej aplikacji.
 
 ## Zmienne środowiskowe
 
@@ -89,8 +109,10 @@ npm test
 
 Osobny symulator w terminalu: `npm run simulator -- ws://localhost:3000/ocpp/ TEST-1`.
 
-## Przed użyciem produkcyjnym
+## Bezpieczeństwo
 
-- Hasło dla każdej stacji. Bez niego połączy się każdy, kto zna jej ID.
-- Osobne konta administratorów zamiast jednego hasła `ADMIN_PASSWORD`.
-- Płatny hosting i baza z kopiami zapasowymi.
+- **Hasła stacji.** „Zabezpiecz hasłem” nadaje stacji losowy `AuthorizationKey` i próbuje go do niej wysłać. Hasło jest wymagane dopiero od chwili, gdy stacja pierwszy raz się nim przedstawi, więc nadanie hasła nie odcina stacji.
+- **Dziennik działań.** Administrator widzi logowania i zmiany z adresem IP, z ostatnich 12 miesięcy. Haseł w nim nie ma.
+- **Logowanie.** 10 nieudanych prób na konto i 50 na adres IP w ciągu kwadransa.
+
+Czego jeszcze nie ma: logowania dwuskładnikowego i osobnych kont administratorów. Obecnie jest jedno wspólne konto `admin`.

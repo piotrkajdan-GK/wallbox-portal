@@ -12,6 +12,7 @@ export interface SimulatorOptions {
   speed?: number;
   meterIntervalMs?: number;
   reconnectMs?: number;
+  model?: string;
 }
 
 interface Active {
@@ -34,9 +35,15 @@ export class SimulatedStation extends EventEmitter {
     ["MeterValueSampleInterval", "3600"],
     ["MeterValuesSampledData", "Energy.Active.Import.Register"],
     ["NumberOfConnectors", "1"],
+    ["ChargeProfileMaxStackLevel", "5"],
+    ["UnlockConnectorOnEVSideDisconnect", "1"],
   ]);
   private options: Required<Omit<SimulatorOptions, "password">> & { password?: string };
   private connection: OcppConnection | undefined;
+  /** Limit z ChargePointMaxProfile w amperach na fazę. */
+  limitA: number | undefined;
+  /** Czy rygiel trzyma kabel w gnieździe. */
+  cableLocked = false;
   private plugged = false;
   private authorizedTag: string | undefined;
   private lastTick = Date.now();
@@ -46,7 +53,11 @@ export class SimulatedStation extends EventEmitter {
 
   constructor(options: SimulatorOptions) {
     super();
-    this.options = { powerW: 11_000, speed: 1, meterIntervalMs: 0, reconnectMs: 5000, ...options };
+    this.options = { powerW: 11_000, speed: 1, meterIntervalMs: 0, reconnectMs: 5000, model: "TeltoCharge (symulacja)", ...options };
+  }
+
+  private get powerW(): number {
+    return Math.min(this.options.powerW, (this.limitA ?? Infinity) * 3 * 230);
   }
 
   get isPlugged(): boolean {
@@ -60,7 +71,7 @@ export class SimulatedStation extends EventEmitter {
       this.connection = new OcppConnection(ws, { onCall: (a, p) => this.onCall(a, p), onMessage: (...m) => this.emit("message", ...m) });
       this.emit("open");
       try {
-        await this.send("BootNotification", { chargePointVendor: "Symulator", chargePointModel: "TeltoCharge (symulacja)", firmwareVersion: "sim-1.0", chargePointSerialNumber: id });
+        await this.send("BootNotification", { chargePointVendor: "Symulator", chargePointModel: this.options.model, firmwareVersion: "sim-1.0", chargePointSerialNumber: id });
         await this.notify(this.status);
       } catch {
         // Zerwane połączenie obsługuje zdarzenie "close".
@@ -105,6 +116,7 @@ export class SimulatedStation extends EventEmitter {
     if (!this.plugged) return;
     this.plugged = false;
     if (this.transaction) await this.end("EVDisconnected");
+    if (this.flag("UnlockConnectorOnEVSideDisconnect")) this.cableLocked = false;
     await this.notify("Available");
   }
 
@@ -135,6 +147,7 @@ export class SimulatedStation extends EventEmitter {
       await this.end("DeAuthorized");
       return;
     }
+    this.cableLocked = true;
     await this.notify("Charging");
     await this.sendMeter();
     this.scheduleMeter();
@@ -152,7 +165,7 @@ export class SimulatedStation extends EventEmitter {
 
   private tick(): void {
     const now = Date.now();
-    if (this.transaction) this.meterWh += (this.options.powerW * this.options.speed * (now - this.lastTick)) / 3_600_000;
+    if (this.transaction) this.meterWh += (this.powerW * this.options.speed * (now - this.lastTick)) / 3_600_000;
     this.lastTick = now;
   }
 
@@ -166,10 +179,10 @@ export class SimulatedStation extends EventEmitter {
     if (!this.transaction) return;
     this.tick();
     const phases = ["L1", "L2", "L3"];
-    const amps = (this.options.powerW / 3 / 230).toFixed(1);
+    const amps = (this.powerW / 3 / 230).toFixed(1);
     const all: Payload[] = [
       { measurand: "Energy.Active.Import.Register", unit: "Wh", value: String(Math.round(this.meterWh)) },
-      { measurand: "Power.Active.Import", unit: "W", value: String(this.options.powerW) },
+      { measurand: "Power.Active.Import", unit: "W", value: String(this.powerW) },
       ...phases.map((phase) => ({ measurand: "Current.Import", unit: "A", phase, value: amps })),
       ...phases.map((phase) => ({ measurand: "Voltage", unit: "V", phase: `${phase}-N`, value: "230" })),
     ];
@@ -212,6 +225,7 @@ export class SimulatedStation extends EventEmitter {
         this.after(async () => {
           await this.end(p.type === "Hard" ? "HardReset" : "SoftReset");
           this.authorizedTag = undefined;
+          this.limitA = undefined; // prawdziwa stacja też może zgubić limit
           this.status = this.plugged ? "Preparing" : "Available";
           this.dropConnection();
         });
@@ -224,11 +238,33 @@ export class SimulatedStation extends EventEmitter {
         };
       }
       case "ChangeConfiguration":
+        if (p.key === "AuthorizationKey") {
+          this.options.password = p.value; // Używane od następnego połączenia.
+          return { status: "Accepted" };
+        }
         if (!this.config.has(p.key)) return { status: "NotSupported" };
         if (p.key === "NumberOfConnectors") return { status: "Rejected" };
         this.config.set(p.key, p.value);
         if (p.key === "MeterValueSampleInterval" && this.transaction) this.scheduleMeter();
         return { status: "Accepted" };
+      case "SetChargingProfile": {
+        // Jak TeltoCharge: inne profile są przyjmowane, ale nie zmieniają prądu.
+        const profile = p.csChargingProfiles;
+        if (profile.chargingProfilePurpose === "ChargePointMaxProfile" && profile.stackLevel === Number(this.config.get("ChargeProfileMaxStackLevel"))) {
+          this.tick();
+          this.limitA = profile.chargingSchedule.chargingSchedulePeriod[0].limit;
+        }
+        return { status: "Accepted" };
+      }
+      case "ClearChargingProfile": {
+        const known = this.limitA !== undefined;
+        this.tick();
+        this.limitA = undefined;
+        return { status: known ? "Accepted" : "Unknown" };
+      }
+      case "UnlockConnector":
+        this.cableLocked = false;
+        return { status: "Unlocked" };
       case "TriggerMessage":
         if (p.requestedMessage === "StatusNotification") {
           this.after(() => this.notify(this.status));

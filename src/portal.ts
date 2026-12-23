@@ -5,13 +5,19 @@ import { type CentralSystem, OCPP_PATH, hashPassword, isStationId, normalizeTag,
 import { OcppError } from "./connection.ts";
 import type { Db } from "./db.ts";
 import { lanAddresses } from "./lan.ts";
+import { detectOutlet } from "./outlet.ts";
 import { buildReport, NO_ORG, reportToExcel, type Scope } from "./report.ts";
 import type { SimulatedStation } from "./simulator.ts";
 
 const SESSION_MS = 12 * 3600_000;
 const LOGIN_WINDOW_MS = 15 * 60_000;
 const LOGIN_ATTEMPTS = 10;
+/** Suma prób z jednego adresu na wszystkie konta. Wyższa, bo całe biuro ma zwykle jeden adres. */
+const ADDRESS_ATTEMPTS = 50;
+const AUDIT_KEPT = "12 months";
 const ADMIN = "admin";
+/** Poniżej 6 A auta nie ładują (IEC 61851-1). */
+const MIN_CURRENT_A = 6;
 const CARD_LABEL = "coalesce(t.deleted_card_label, c.label) as card_label";
 const JOIN_CARD = "left join cards c on c.id_tag = t.id_tag and c.org_id is not distinct from t.org_id";
 
@@ -88,6 +94,12 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
     return user && same(signature, sign(id, expires, user.password_hash)) ? { id: user.id, login: user.login, orgId: user.org_id, orgName: user.org_name } : undefined;
   };
 
+  const audit = (login: string, req: Request, method = req.method) => {
+    db.query("insert into audit (login, ip, method, path) values ($1, $2, $3, $4)", [login, req.ip ?? null, method, req.originalUrl.split("?")[0]!.replace(/^\/api/, "").slice(0, 300)])
+      .then(() => db.query("delete from audit where at < now() - $1::interval", [AUDIT_KEPT]))
+      .catch((err) => console.error("Błąd zapisu dziennika działań:", err.message));
+  };
+
   app.post("/api/login", async (req, res) => {
     const login = normalizeLogin(req.body?.login) || ADMIN;
     const password = String(req.body?.password ?? "").slice(0, 200);
@@ -95,17 +107,21 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
     for (const [key, value] of failures) if (value.until < now) failures.delete(key);
     // Limit na adres i konto osobno, żeby jedna osoba w biurze nie zablokowała pozostałych.
     const attempt = `${req.ip} ${login}`;
-    const failed = failures.get(attempt);
-    if (failed && failed.count >= LOGIN_ATTEMPTS) throw new HttpError(429, "Za dużo prób. Spróbuj ponownie za kwadrans.");
+    const address = String(req.ip);
+    const count = (key: string) => failures.get(key)?.count ?? 0;
+    if (count(attempt) >= LOGIN_ATTEMPTS || count(address) >= ADDRESS_ATTEMPTS) throw new HttpError(429, "Za dużo prób. Spróbuj ponownie za kwadrans.");
 
     const user = login === ADMIN ? undefined : await findUser("login", login);
-    const valid = login === ADMIN ? same(password, options.password) : verifyPassword(password, user?.password_hash ?? noUserHash) && !!user;
+    const valid = login === ADMIN ? same(password, options.password) : (await verifyPassword(password, user?.password_hash ?? noUserHash)) && !!user;
     if (!valid) {
       if (failures.size > 10_000) failures.clear();
-      failures.set(attempt, { count: (failed?.count ?? 0) + 1, until: now + LOGIN_WINDOW_MS });
+      for (const key of [attempt, address]) failures.set(key, { count: count(key) + 1, until: now + LOGIN_WINDOW_MS });
+      // Nieznanego loginu nie zapisujemy, bo ktoś mógł wpisać w to pole hasło.
+      audit(login === ADMIN || user ? login : "(nieznany login)", req, "FAILED");
       throw new HttpError(401, "Nieprawidłowy login lub hasło");
     }
     failures.delete(attempt);
+    audit(login, req);
     startSession(req, res, user ? String(user.id) : ADMIN, user?.password_hash ?? options.password);
     res.json({ ok: true });
   });
@@ -119,6 +135,11 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
     const account = await readSession(req);
     if (!account) throw new HttpError(401, "Zaloguj się");
     res.locals.account = account;
+    if (req.method !== "GET" && !req.path.startsWith("/simulator/")) {
+      res.on("finish", () => {
+        if (res.statusCode < 400) audit(account.login, req);
+      });
+    }
     next();
   });
   app.use("/api", api);
@@ -142,7 +163,7 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
     const scope = inScope(scopeOf(res));
     const [stations, connectors, transactions, cards, unknownCards, organizations, users] = await Promise.all([
       db.query(
-        `select s.id, s.name, s.vendor, s.model, s.firmware, s.serial, s.booted_at, s.last_seen_at, s.org_id, o.name as org_name, s.password_hash is not null as has_password
+        `select s.id, s.name, s.vendor, s.model, s.firmware, s.serial, s.booted_at, s.last_seen_at, s.installer_max_a, s.limit_a, s.limit_state, s.limit_at, s.outlet, s.cable_lock, s.cable_lock_state, s.org_id, o.name as org_name, s.password_hash is not null as has_password, s.password_confirmed
          from stations s left join organizations o on o.id = s.org_id where $1::boolean or s.org_id is not distinct from $2::int order by s.name, s.id`,
         scope,
       ),
@@ -161,6 +182,10 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
       account: { login: account.login, admin, orgName: account.orgName },
       stations: stations.map((s) => ({
         ...s,
+        // Wybór administratora ma pierwszeństwo przed rozpoznaniem po modelu.
+        outlet_detected: detectOutlet(s.model as string | null) ?? null,
+        outlet: s.outlet ?? detectOutlet(s.model as string | null) ?? null,
+        outlet_manual: s.outlet !== null,
         online: central.isOnline(s.id as string),
         connectors: connectors.filter((c) => c.station_id === s.id),
         transactions: transactions.filter((t) => t.station_id === s.id),
@@ -211,6 +236,60 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
     if (!Number.isInteger(transactionId)) throw new HttpError(400, "Brak numeru sesji");
     await requireStation(res, req.params.id);
     res.json({ status: await central.remoteStop(req.params.id, transactionId) });
+  });
+
+  /**
+   * Limit tylko w dół: nie może przekroczyć prądu, który ustawił instalator.
+   * Tę górną granicę wpisuje administrator, a właściciel zmienia sam limit.
+   */
+  api.put("/stations/:id/limit", async (req, res) => {
+    const { id } = req.params;
+    await requireStation(res, id);
+    let max: number;
+    if (accountOf(res).orgId === undefined) {
+      max = amps(req.body?.installerMaxA, MIN_CURRENT_A, 80, "Prąd ustawiony przez instalatora");
+    } else {
+      const [station] = await db.query<{ installer_max_a: number | null }>("select installer_max_a from stations where id = $1", [id]);
+      if (!station?.installer_max_a) throw new HttpError(409, "Administrator musi najpierw wpisać prąd ustawiony przez instalatora");
+      max = station.installer_max_a;
+    }
+    const limitA = req.body?.limitA;
+    const limit = limitA === null || limitA === "" ? null : amps(limitA, MIN_CURRENT_A, max, "Limit");
+    await db.query("update stations set installer_max_a = $2, limit_a = $3, limit_state = 'pending', limit_at = now() where id = $1", [id, max, limit]);
+    await central.sendLimit(id);
+    central.emit("change");
+    const [saved] = await db.query("select limit_a, limit_state from stations where id = $1", [id]);
+    res.json(saved);
+  });
+
+  // --- Kabel w gnieździe ---
+
+  async function requireSocket(res: Response, id: string): Promise<void> {
+    await requireStation(res, id);
+    const [station] = await db.query<{ outlet: string | null; model: string | null }>("select outlet, model from stations where id = $1", [id]);
+    if ((station?.outlet ?? detectOutlet(station?.model ?? null)) !== "socket") throw new HttpError(409, "Ta stacja nie jest oznaczona jako stacja z gniazdem");
+  }
+
+  api.put("/stations/:id/cable-lock", async (req, res) => {
+    const { id } = req.params;
+    await requireSocket(res, id);
+    if (typeof req.body?.locked !== "boolean") throw new HttpError(400, "Brak pola locked");
+    await db.query("update stations set cable_lock = $2, cable_lock_state = 'pending' where id = $1", [id, req.body.locked]);
+    await central.sendCableLock(id);
+    central.emit("change");
+    const [saved] = await db.query("select cable_lock, cable_lock_state from stations where id = $1", [id]);
+    res.json(saved);
+  });
+
+  api.post("/stations/:id/unlock", async (req, res) => {
+    const { id } = req.params;
+    await requireSocket(res, id);
+    const connectorId = Number(req.body?.connectorId ?? 1);
+    if (!Number.isInteger(connectorId) || connectorId < 1) throw new HttpError(400, "Nieprawidłowy numer złącza");
+    // Według OCPP odblokowanie w trakcie ładowania kończy sesję, więc wymagamy, żeby ktoś zrobił to świadomie.
+    const open = await db.query("select 1 from transactions where station_id = $1 and connector_id = $2 and stopped_at is null", [id, connectorId]);
+    if (open.length) throw new HttpError(409, "Trwa ładowanie. Najpierw je zatrzymaj, a potem zwolnij kabel.");
+    res.json(await central.call(id, "UnlockConnector", { connectorId }));
   });
 
   // --- Sesje i raport ---
@@ -319,7 +398,7 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
     const account = accountOf(res);
     if (account.id === undefined) throw new HttpError(400, "Hasło administratora zmienia się w ustawieniach serwera (ADMIN_PASSWORD)");
     const user = await findUser("id", account.id);
-    if (!user || !verifyPassword(String(req.body?.current ?? "").slice(0, 200), user.password_hash)) throw new HttpError(400, "Obecne hasło jest nieprawidłowe");
+    if (!user || !(await verifyPassword(String(req.body?.current ?? "").slice(0, 200), user.password_hash))) throw new HttpError(400, "Obecne hasło jest nieprawidłowe");
     const next = String(req.body?.next ?? "");
     if (next.length < 10 || next.length > 200) throw new HttpError(400, "Nowe hasło musi mieć co najmniej 10 znaków");
     const hash = hashPassword(next);
@@ -450,7 +529,7 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
     if (req.body?.name !== undefined) await db.query("update stations set name = $2 where id = $1", [req.params.id, text(req.body.name, "Nazwa", 80)]);
     if (req.body?.password !== undefined) {
       const password = stationPassword(req.body.password);
-      await db.query("update stations set password_hash = $2 where id = $1", [req.params.id, password && hashPassword(password)]);
+      await db.query("update stations set password_hash = $2, password_confirmed = true where id = $1", [req.params.id, password && hashPassword(password)]);
       central.disconnect(req.params.id);
     }
     central.emit("change");
@@ -464,6 +543,20 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
     await db.query("delete from stations where id = $1", [req.params.id]);
     central.emit("change");
     res.json({ ok: true });
+  });
+
+  api.put("/stations/:id/outlet", async (req, res) => {
+    await requireStation(res, req.params.id);
+    const outlet = req.body?.outlet || null;
+    if (outlet !== null && outlet !== "socket" && outlet !== "cable") throw new HttpError(400, "Wybierz gniazdo albo kabel");
+    await db.query("update stations set outlet = $2 where id = $1", [req.params.id, outlet]);
+    central.emit("change");
+    res.json({ ok: true });
+  });
+
+  api.post("/stations/:id/secure", async (req, res) => {
+    await requireStation(res, req.params.id);
+    res.json(await central.secure(req.params.id));
   });
 
   api.post("/stations/:id/reset", async (req, res) => {
@@ -484,6 +577,12 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
 
   api.get("/stations/:id/messages", async (req, res) => {
     res.json(await db.query("select id, at, direction, kind, action, payload from messages where station_id = $1 order by id desc limit 200", [req.params.id]));
+  });
+
+  // --- Dziennik działań ---
+
+  api.get("/audit", async (_req, res) => {
+    res.json(await db.query("select id, at, login, ip, method, path from audit order by id desc limit 300"));
   });
 
   // --- Symulator (tylko gdy jest włączony) ---
@@ -548,6 +647,12 @@ function normalizeLogin(value: unknown): string {
 function newPassword(): string {
   const alphabet = "abcdefghjkmnpqrstuvwxyz23456789+"; // 32 znaki, więc każdy jest tak samo prawdopodobny
   return [...randomBytes(16)].map((b) => alphabet[b % 32]).join("");
+}
+
+function amps(value: unknown, min: number, max: number, field: string): number {
+  const number = value === "" || value === null ? Number.NaN : Number(value);
+  if (!Number.isInteger(number) || number < min || number > max) throw new HttpError(400, `${field}: wpisz pełną liczbę od ${min} do ${max} A`);
+  return number;
 }
 
 function numericId(value: string): number {

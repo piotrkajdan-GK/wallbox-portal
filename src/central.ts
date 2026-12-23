@@ -1,7 +1,8 @@
-import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
 import { EventEmitter } from "node:events";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
+import { promisify } from "node:util";
 import { WebSocketServer, type WebSocket } from "ws";
 import { OcppConnection, OcppError, type Direction, type Kind, type Payload } from "./connection.ts";
 import type { Db } from "./db.ts";
@@ -12,6 +13,10 @@ const HEARTBEAT_S = 300;
 const PORTAL_TAG_VALID_MS = 10 * 60_000;
 const MESSAGES_KEPT = 2000;
 const MAX_UNKNOWN_STATIONS = 20;
+const LIMIT_PROFILE_ID = 1;
+/** Wartość false zostawia kabel w gnieździe po odłączeniu go od auta. */
+const CABLE_KEY = "UnlockConnectorOnEVSideDisconnect";
+const DAY_MS = 86_400_000;
 
 /** Ustawienia wysyłane do stacji po starcie. Stacja może je zgubić po restarcie, więc sprawdzamy je za każdym razem. */
 export const DESIRED_CONFIG: Record<string, string> = {
@@ -53,9 +58,27 @@ export function hashPassword(password: string): string {
   return `${salt.toString("hex")}:${scryptSync(password, salt, 32).toString("hex")}`;
 }
 
-export function verifyPassword(password: string, stored: string): boolean {
+const scryptAsync = promisify<string, Buffer, number, Buffer>(scrypt);
+
+/** Liczy w tle, żeby seria prób logowania nie zatrzymała obsługi stacji. */
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const [salt = "", hash = ""] = stored.split(":");
-  return timingSafeEqual(scryptSync(password, Buffer.from(salt, "hex"), 32), Buffer.from(hash, "hex"));
+  return timingSafeEqual(await scryptAsync(password, Buffer.from(salt, "hex"), 32), Buffer.from(hash, "hex"));
+}
+
+/** 40 znaków szesnastkowych mieści się w limicie OCPP i w zakresie 32-40 znaków, który podaje Teltonika. */
+export function newStationPassword(): string {
+  return randomBytes(20).toString("hex").toUpperCase();
+}
+
+/** Sprawdza nagłówek Basic. Część stacji wysyła klucz jako tekst, a część jako bajty zapisane w nim szesnastkowo. */
+async function validStationAuth(header: string | undefined, id: string, stored: string): Promise<boolean> {
+  const [scheme, encoded = ""] = (header ?? "").split(" ");
+  const decoded = Buffer.from(encoded, "base64");
+  const separator = Buffer.from(`${id}:`);
+  if (scheme?.toLowerCase() !== "basic" || !decoded.subarray(0, separator.length).equals(separator)) return false;
+  const key = decoded.subarray(separator.length);
+  return (await verifyPassword(key.toString(), stored)) || (key.length === 20 && (await verifyPassword(key.toString("hex").toUpperCase(), stored)));
 }
 
 /** Klucza stacji nie zapisujemy w dzienniku. */
@@ -72,6 +95,12 @@ function sameSetting(a: string, b: string): boolean {
   const norm = (v: string) =>
     v.split(",").map((x) => x.trim().toLowerCase()).map((x) => (x === "true" ? "1" : x === "false" ? "0" : x)).sort().join(",");
   return norm(a) === norm(b);
+}
+
+/** Część stacji zapisuje wartości logiczne jako 0/1, więc odpowiadamy w tym samym formacie. */
+function inFormatOf(current: string, desired: string): string {
+  const numeric = /^[01]$/.test(current) && /^(true|false)$/.test(desired);
+  return numeric ? (desired === "true" ? "1" : "0") : desired;
 }
 
 /** Serwer centralny OCPP 1.6J. Emituje "change", gdy zmienia się coś widocznego w portalu. */
@@ -123,7 +152,7 @@ export class CentralSystem extends EventEmitter {
     const id = stationIdFromUrl(req.url ?? "");
     if (!id) return reject("404 Not Found");
 
-    const [station] = await this.db.query<{ password_hash: string | null }>("select password_hash from stations where id = $1", [id]);
+    const [station] = await this.db.query<{ password_hash: string | null; password_confirmed: boolean }>("select password_hash, password_confirmed from stations where id = $1", [id]);
     if (!station) {
       if (this.unknownStations.size < MAX_UNKNOWN_STATIONS || this.unknownStations.has(id)) {
         this.unknownStations.set(id, new Date());
@@ -132,14 +161,11 @@ export class CentralSystem extends EventEmitter {
       return reject("404 Not Found");
     }
     if (station.password_hash) {
-      const [scheme, encoded = ""] = (req.headers.authorization ?? "").split(" ");
-      const decoded = Buffer.from(encoded, "base64").toString();
-      const separator = decoded.indexOf(":");
-      const ok =
-        scheme?.toLowerCase() === "basic" &&
-        decoded.slice(0, separator) === id &&
-        verifyPassword(decoded.slice(separator + 1), station.password_hash);
-      if (!ok) {
+      const ok = await validStationAuth(req.headers.authorization, id, station.password_hash);
+      if (ok && !station.password_confirmed) {
+        await this.db.query("update stations set password_confirmed = true where id = $1 and password_hash = $2", [id, station.password_hash]);
+      }
+      if (!ok && station.password_confirmed) {
         console.warn(`Stacja ${id}: błędne hasło`);
         return reject("401 Unauthorized", 'WWW-Authenticate: Basic realm="ocpp"\r\n');
       }
@@ -273,7 +299,11 @@ export class CentralSystem extends EventEmitter {
     );
     session.booted = true;
     // Chwila przerwy, żeby odpowiedź na BootNotification dotarła przed naszymi wywołaniami.
-    this.later(500, () => this.configure(session));
+    this.later(500, async () => {
+      await this.configure(session).catch((err) => console.warn(`Stacja ${id}: ustawienia: ${err.message}`));
+      await this.sendLimit(id);
+      await this.sendCableLock(id);
+    });
     return { status: "Accepted", currentTime: new Date().toISOString(), interval: HEARTBEAT_S };
   }
 
@@ -283,10 +313,84 @@ export class CentralSystem extends EventEmitter {
       const desired = DESIRED_CONFIG[item?.key];
       const value = String(item?.value ?? "");
       if (desired === undefined || item.readonly === true || sameSetting(value, desired)) continue;
-      // Część stacji zapisuje wartości logiczne jako 0/1, więc odpowiadamy w tym samym formacie.
-      const numeric = /^[01]$/.test(value) && /^(true|false)$/.test(desired);
-      await session.connection.call("ChangeConfiguration", { key: item.key, value: numeric ? (desired === "true" ? "1" : "0") : desired });
+      await session.connection.call("ChangeConfiguration", { key: item.key, value: inFormatOf(value, desired) });
     }
+  }
+
+  /**
+   * Wysyła stacji limit prądu zapisany w bazie albo go usuwa. Stacja może zgubić limit po restarcie, więc wołamy to po każdym jej starcie.
+   *
+   * TeltoCharge stosuje limit tylko z ChargePointMaxProfile na najwyższym poziomie stosu. Inne profile przyjmuje, ale ignoruje:
+   * https://community.teltonika.lt/t/teltocharge-evc16150-fw-v1-16-4-ocpp-txdefaultprofile-txprofile-accepted-but-not-applied/22369
+   */
+  async sendLimit(stationId: string): Promise<void> {
+    const [station] = await this.db.query<{ limit_a: number | null; limit_state: string | null }>("select limit_a, limit_state from stations where id = $1", [stationId]);
+    if (!station || (station.limit_a === null && station.limit_state === null) || !this.isOnline(stationId)) return;
+    const limit = station.limit_a;
+    let accepted: boolean;
+    try {
+      if (limit === null) {
+        // "Unknown" znaczy, że stacja nie ma już tego profilu, czyli limit i tak nie działa.
+        const { status } = await this.call(stationId, "ClearChargingProfile", { id: LIMIT_PROFILE_ID });
+        accepted = status === "Accepted" || status === "Unknown";
+      } else {
+        accepted = await this.setMaxProfile(stationId, limit);
+      }
+    } catch (err) {
+      // Rozłączenie lub brak odpowiedzi: limit czeka na kolejne połączenie. Błąd zwrócony przez stację to odmowa.
+      if (err instanceof OcppError && (err.code === "Disconnected" || err.code === "Timeout")) return;
+      accepted = false;
+    }
+    // Warunek na limit_a chroni przed nadpisaniem stanu, gdy operator zdążył wpisać inną wartość.
+    await this.db.query(
+      "update stations set limit_state = $3, limit_at = now() where id = $1 and limit_a is not distinct from $2::int",
+      [stationId, limit, accepted ? (limit === null ? null : "applied") : "rejected"],
+    );
+    this.emit("change");
+  }
+
+  /** Uzgadnia ze stacją stałą blokadę kabla zapisaną w bazie. */
+  async sendCableLock(stationId: string): Promise<void> {
+    const [station] = await this.db.query<{ cable_lock: boolean | null }>("select cable_lock from stations where id = $1", [stationId]);
+    if (!station || station.cable_lock === null || !this.isOnline(stationId)) return;
+    let state: "applied" | "reboot" | "rejected";
+    try {
+      const { configurationKey } = await this.call(stationId, "GetConfiguration", { key: [CABLE_KEY] });
+      const item = (Array.isArray(configurationKey) ? configurationKey : []).find((k) => k?.key === CABLE_KEY);
+      const desired = String(!station.cable_lock);
+      if (!item) state = "rejected";
+      else if (sameSetting(String(item.value ?? ""), desired)) state = "applied";
+      else {
+        const { status } = await this.call(stationId, "ChangeConfiguration", { key: CABLE_KEY, value: inFormatOf(String(item.value ?? ""), desired) });
+        state = status === "Accepted" ? "applied" : status === "RebootRequired" ? "reboot" : "rejected";
+      }
+    } catch (err) {
+      if (err instanceof OcppError && (err.code === "Disconnected" || err.code === "Timeout")) return;
+      state = "rejected";
+    }
+    await this.db.query("update stations set cable_lock_state = $3 where id = $1 and cable_lock = $2", [stationId, station.cable_lock, state]);
+    this.emit("change");
+  }
+
+  private async setMaxProfile(stationId: string, limit: number): Promise<boolean> {
+    const { configurationKey } = await this.call(stationId, "GetConfiguration", { key: ["ChargeProfileMaxStackLevel"] });
+    const stackLevel = Number.parseInt(configurationKey?.[0]?.value, 10) || 0;
+    const send = async (kind: Payload, schedule: Payload) => {
+      const { status } = await this.call(stationId, "SetChargingProfile", {
+        connectorId: 0,
+        csChargingProfiles: {
+          chargingProfileId: LIMIT_PROFILE_ID,
+          stackLevel,
+          chargingProfilePurpose: "ChargePointMaxProfile",
+          ...kind,
+          chargingSchedule: { ...schedule, chargingRateUnit: "A", chargingSchedulePeriod: [{ startPeriod: 0, limit }] },
+        },
+      });
+      return status === "Accepted";
+    };
+    // Początek dobę wstecz, żeby limit działał od razu także na stacji z przestawionym zegarem.
+    const startSchedule = new Date(Date.now() - DAY_MS).toISOString();
+    return (await send({ chargingProfileKind: "Absolute" }, { startSchedule })) || (await send({ chargingProfileKind: "Relative" }, {}));
   }
 
   private async onStatus(id: string, p: Payload): Promise<Payload> {
@@ -440,6 +544,24 @@ export class CentralSystem extends EventEmitter {
 
   async remoteStop(stationId: string, transactionId: number): Promise<string> {
     return String((await this.call(stationId, "RemoteStopTransaction", { transactionId })).status);
+  }
+
+  /**
+   * Nadaje stacji nowe hasło i próbuje je do niej wysłać. Do czasu, aż stacja się nim przedstawi, wpuszczamy ją po staremu,
+   * bo nie każda stacja zaczyna używać hasła od razu i nie wolno jej odciąć od serwera.
+   */
+  async secure(stationId: string): Promise<{ password: string; sent: string | null }> {
+    const password = newStationPassword();
+    await this.db.query("update stations set password_hash = $2, password_confirmed = false where id = $1", [stationId, hashPassword(password)]);
+    this.emit("change");
+    if (!this.isOnline(stationId)) return { password, sent: null };
+    try {
+      const { status } = await this.call(stationId, "ChangeConfiguration", { key: "AuthorizationKey", value: password });
+      return { password, sent: String(status) };
+    } catch (err) {
+      if (err instanceof OcppError) return { password, sent: "Rejected" };
+      throw err;
+    }
   }
 
   disconnect(stationId: string): void {

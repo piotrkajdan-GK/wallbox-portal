@@ -105,6 +105,12 @@ form, .stack { display: grid; gap: 16px; }
 .checks { display: grid; gap: 4px; max-height: 50vh; overflow-y: auto; }
 .check { display: flex; align-items: center; gap: 10px; min-height: 36px; font-weight: 400; }
 .check input { width: 18px; min-height: 18px; margin: 0; accent-color: var(--accent); }
+.switch { display: flex; align-items: center; gap: 12px; cursor: pointer; }
+.switch input { appearance: none; flex: none; width: 44px; min-height: 0; height: 24px; margin: 0; padding: 0; border: 0; border-radius: 12px; background: var(--muted); position: relative; cursor: pointer; transition: background .15s; }
+.switch input::before { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--panel); transition: transform .15s; }
+.switch input:checked { background: var(--accent); }
+.switch input:checked::before { transform: translateX(20px); }
+.switch input:disabled { opacity: .5; }
 .check:has(:disabled) { color: var(--muted); }
 .error { color: var(--danger); }
 .login { max-width: 360px; margin: 12vh auto 0; width: 100%; }
@@ -115,7 +121,7 @@ form, .stack { display: grid; gap: 16px; }
   header { padding: 8px 16px; }
   .brand { flex: 1; }
   .brand span { display: none; }
-  nav { order: 1; flex-basis: 100%; }
+  nav { order: 1; flex-basis: 100%; flex-wrap: wrap; }
   .facts { grid-template-columns: 1fr; }
   .facts dd { margin-bottom: 8px; }
 }

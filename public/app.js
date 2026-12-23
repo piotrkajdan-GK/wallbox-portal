@@ -72,7 +72,7 @@ function openForm({ title, fields = [], content, submit, onsubmit }) {
     }
   } },
     h("h2", {}, title),
-    fields.map((f) => h("label", {}, f.label, f.options ? select(f) : h("input", { name: f.name, type: f.type ?? "text", value: f.value ?? "", required: f.required, minlength: f.min, maxlength: f.max, autocomplete: f.autocomplete ?? "off" }), f.hint && h("span", { class: "hint" }, f.hint))),
+    fields.map((f) => h("label", {}, f.label, f.options ? select(f) : h("input", { name: f.name, type: f.type ?? "text", value: f.value ?? "", required: f.required, [f.type === "number" ? "min" : "minlength"]: f.min, [f.type === "number" ? "max" : "maxlength"]: f.max, autocomplete: f.autocomplete ?? "off" }), f.hint && h("span", { class: "hint" }, f.hint))),
     content,
     error,
     h("div", { class: "actions" }, h("button", { class: "primary" }, submit), h("button", { type: "button", onclick: () => dialog.close() }, "Anuluj")),
@@ -119,6 +119,93 @@ const orgName = (row) => isAdmin() && (row.org_name ?? NO_ORG);
 
 // --- Stacje ---
 
+/** Limit jest skuteczny dopiero, gdy potwierdza to pomiar. Stacja potrafi go przyjąć i nie zastosować. */
+function limitExceeded(station) {
+  if (station.limit_state !== "applied" || station.limit_a === null) return undefined;
+  return station.transactions.find((t) => t.current_a > station.limit_a + 1 && new Date(t.meter_at) - new Date(station.limit_at) > 60_000);
+}
+
+function limitNote(station) {
+  const { limit_a: limit, limit_state: status } = station;
+  if (limit === null && !status) return undefined;
+  const label = limit === null ? "Usunięcie limitu prądu" : `Limit prądu ${limit} A`;
+  if (status === "rejected") return h("p", { class: "error" }, `${label}: stacja odrzuciła zmianę.`);
+  if (status === "pending") return h("p", { class: "hint" }, `${label}: czeka na połączenie ze stacją.`);
+  const over = limitExceeded(station);
+  if (over) return h("p", { class: "error" }, `${label} nie działa: stacja podaje ${number(over.current_a, 1)} A.`);
+  return h("p", { class: "hint" }, label);
+}
+
+const changeLimit = (station) => openForm({
+  title: `Maksymalny prąd: ${station.name}`,
+  submit: "Zapisz limit",
+  fields: [
+    ...(isAdmin() ? [{ name: "installerMaxA", label: "Prąd ustawiony przez instalatora (A)", type: "number", value: station.installer_max_a, required: true, min: 6, max: 80, hint: "Wartość z aplikacji Teltonika. Portal nie pozwoli jej przekroczyć." }] : []),
+    { name: "limitA", label: "Limit z portalu (A na fazę)", type: "number", value: station.limit_a, min: 6, max: isAdmin() ? 80 : station.installer_max_a, hint: isAdmin() ? "Od 6 A do prądu ustawionego przez instalatora. Puste pole usuwa limit." : `Od 6 do ${station.installer_max_a} A. Puste pole usuwa limit.` },
+  ],
+  onsubmit: async (v) => {
+    const saved = await api(`/stations/${encodeURIComponent(station.id)}/limit`, "PUT", v);
+    if (saved.limit_state === "rejected") throw new Error("Stacja odrzuciła zmianę.");
+    if (saved.limit_state === "pending") return "Zapisano. Stacja dostanie zmianę, gdy się połączy.";
+    return saved.limit_a === null ? "Limit usunięty." : `Stacja przyjęła limit ${saved.limit_a} A. Sprawdź prąd podczas ładowania.`;
+  },
+});
+
+function limitRow(station) {
+  const canChange = isAdmin() || station.installer_max_a !== null;
+  return h("div", { class: "connector" },
+    limitNote(station) ?? h("p", { class: "hint" }, canChange ? "Bez limitu prądu z portalu" : "Limit prądu będzie dostępny, gdy administrator uzupełni dane stacji"),
+    canChange && action("Zmień limit", () => changeLimit(station), { id: `limit-${station.id}` }));
+}
+
+const LOCK_NOTE = {
+  pending: "Zmiana czeka na połączenie ze stacją.",
+  reboot: "Zmiana zadziała po restarcie stacji.",
+  rejected: "Stacja nie przyjęła tego ustawienia.",
+};
+
+const chooseOutlet = (station) => openForm({
+  title: `Rodzaj stacji: ${station.name}`,
+  submit: "Zapisz",
+  fields: [{
+    name: "outlet", label: "Wyjście", value: station.outlet_manual ? station.outlet : "",
+    options: [["", `Rozpoznaj po modelu (${{ socket: "gniazdo", cable: "kabel" }[station.outlet_detected] ?? "nierozpoznany"})`], ["socket", "Gniazdo"], ["cable", "Zintegrowany kabel"]],
+    hint: "Suwak blokady kabla pojawia się tylko przy stacji z gniazdem.",
+  }],
+  onsubmit: (v) => api(`/stations/${encodeURIComponent(station.id)}/outlet`, "PUT", v).then(() => "Zapisano rodzaj stacji."),
+});
+
+function cableRow(station) {
+  if (station.outlet !== "socket") {
+    return isAdmin() && !station.outlet && h("div", { class: "connector" },
+      h("p", { class: "hint" }, "Nie udało się rozpoznać, czy stacja ma gniazdo czy kabel"), action("Wybierz", () => chooseOutlet(station), { id: `outlet-${station.id}` }));
+  }
+  const path = `/stations/${encodeURIComponent(station.id)}`;
+  const toggle = async (e) => {
+    const box = e.target;
+    box.disabled = true;
+    try {
+      const { cable_lock: locked, cable_lock_state: status } = await api(`${path}/cable-lock`, "PUT", { locked: box.checked });
+      toast(LOCK_NOTE[status] ?? (locked ? "Stacja przyjęła ustawienie. Kabel zostanie zablokowany od następnego ładowania." : "Kabel będzie się zwalniał po odłączeniu od auta. Jeśli jest teraz zablokowany, użyj „Zwolnij kabel”."));
+    } catch (err) {
+      box.checked = !box.checked;
+      toast(err.message);
+    } finally {
+      box.disabled = false;
+    }
+  };
+  const unlock = async () => {
+    const { status } = await api(`${path}/unlock`, "POST", { connectorId: 1 });
+    return { Unlocked: "Kabel zwolniony.", UnlockFailed: "Stacja nie zdołała zwolnić kabla.", NotSupported: "Stacja nie obsługuje zdalnego zwolnienia kabla." }[status] ?? `Odpowiedź stacji: ${status}`;
+  };
+  const note = LOCK_NOTE[station.cable_lock_state];
+  return h("div", { class: "connector" },
+    h("div", {},
+      h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", id: `lock-${station.id}`, checked: station.cable_lock === true, onchange: toggle }), "Zostaw kabel zablokowany w gnieździe"),
+      h("p", { class: station.cable_lock_state === "rejected" ? "error" : "hint" }, note ?? (station.cable_lock ? "Kabel zostaje w stacji także po odłączeniu od auta." : "Kabel zwalnia się po odłączeniu od auta."))),
+    action("Zwolnij kabel", unlock, { disabled: !station.online || station.transactions.length > 0, id: `unlock-${station.id}` }));
+}
+
 function connectorRow(station, connector) {
   const tx = station.transactions.find((t) => t.connector_id === connector.connector_id);
   const [label, tone] = !station.online ? ["Brak połączenia", "off"] : (STATUS[connector.status] ?? ["Czeka na pierwszy status", "off"]);
@@ -139,7 +226,7 @@ function connectorRow(station, connector) {
       tx && h("p", { class: "hint" }, `${who(tx)}, od ${dateTime(tx.started_at)}`),
     ),
     tx && h("dl", { class: "figures" },
-      [["Energia", energy(tx)], ["Moc", tx.power_w === null ? "–" : `${number(tx.power_w / 1000, 1)} kW`], ["Czas", duration(tx.started_at)]]
+      [["Energia", energy(tx)], ["Prąd", tx.current_a === null ? "–" : `${number(tx.current_a, 1)} A`], ["Moc", tx.power_w === null ? "–" : `${number(tx.power_w / 1000, 1)} kW`], ["Czas", duration(tx.started_at)]]
         .map(([dt, dd]) => h("div", {}, h("dt", {}, dt), h("dd", {}, dd)))),
     tx
       ? action("Zatrzymaj ładowanie", stop, { class: "danger", disabled: !station.online, id: `stop-${key}` })
@@ -176,7 +263,7 @@ const addStation = (id = "") => openForm({
   fields: [
     { name: "id", label: "ID stacji (Charge point ID)", value: id, required: true, max: 64, hint: "Zwykle numer seryjny. Musi być taki sam jak w ustawieniach wallboxa." },
     { name: "name", label: "Nazwa", max: 80, hint: "Na przykład miejsce, w którym stoi." },
-    { name: "password", label: "Hasło stacji (opcjonalne)", max: 40, hint: "Wpisz tylko, jeśli to samo hasło jest ustawione w wallboxie. Od 32 do 40 znaków." },
+    { name: "password", label: "Hasło stacji (opcjonalne)", max: 40, hint: "Zostaw puste. Hasło nadasz później przyciskiem „Zabezpiecz hasłem” w szczegółach stacji." },
   ],
   onsubmit: async (values) => {
     await api("/stations", "POST", values);
@@ -209,8 +296,13 @@ function unknownCardsPanel() {
 }
 
 function stationsPage() {
+  const unprotected = state.stations.filter((s) => s.id !== state.simulator?.stationId && !(s.has_password && s.password_confirmed));
   return [
     h("div", { class: "bar" }, h("h1", {}, "Stacje"), isAdmin() && action("Dodaj stację", () => addStation(), { id: "add-station" })),
+    isAdmin() && unprotected.length > 0 && h("section", { class: "panel notice" },
+      h("h2", {}, "Stacje bez działającego hasła"),
+      h("p", { class: "hint" }, "Kto zna ID takiej stacji, może się pod nią podszyć. Otwórz stację i kliknij „Zabezpiecz hasłem”."),
+      h("div", { class: "actions" }, unprotected.map((s) => h("a", { href: `#stacja/${encodeURIComponent(s.id)}` }, s.name)))),
     state.unknownStations?.length > 0 && h("section", { class: "panel notice" },
       h("h2", {}, "Nowe stacje próbują się połączyć"),
       h("div", { class: "rows" }, state.unknownStations.map((s) => h("div", { class: "bar" },
@@ -222,6 +314,8 @@ function stationsPage() {
         h("div", {}, h("h2", {}, s.name), h("p", { class: "hint" }, [orgName(s), s.id, s.vendor, s.model].filter(Boolean).join(", "))),
         isAdmin() && h("a", { href: `#stacja/${encodeURIComponent(s.id)}` }, "Szczegóły")),
       connectorRows(s),
+      limitRow(s),
+      cableRow(s),
       state.simulator?.stationId === s.id && simulatorControls())),
     state.stations.length === 0 && h("p", { class: "empty" }, isAdmin() ? "Nie ma jeszcze żadnej stacji. Wpisz w wallboxie adres serwera podany niżej, a stacja sama się tu zgłosi." : "Twoja organizacja nie ma jeszcze przydzielonych stacji. Przydziela je administrator."),
     isAdmin() && h("section", { class: "panel" },
@@ -243,6 +337,10 @@ async function stationPage(id) {
 
   const rename = () => openForm({ title: "Zmień nazwę", submit: "Zapisz", fields: [{ name: "name", label: "Nazwa", value: station.name, required: true, max: 80 }], onsubmit: (v) => api(path, "PATCH", v).then(() => "Zapisano nazwę.") });
   const password = () => openForm({ title: "Hasło stacji", submit: "Zapisz hasło", fields: [{ name: "password", label: "Nowe hasło", max: 40, hint: "Od 32 do 40 znaków, takie samo jak AuthorizationKey w wallboxie. Puste pole wyłącza hasło." }], onsubmit: (v) => api(path, "PATCH", v).then(() => "Zapisano. Stacja połączy się ponownie.") });
+  const secure = async () => {
+    if (station.has_password && !confirm("Nadać stacji nowe hasło? Obecne przestanie działać.")) return;
+    showStationPassword(station, await api(`${path}/secure`, "POST"));
+  };
   const remove = async () => {
     if (!confirm(`Usunąć stację ${station.name}?`)) return;
     await api(path, "DELETE");
@@ -256,13 +354,15 @@ async function stationPage(id) {
 
   return [
     h("div", { class: "bar" }, h("div", {}, h("a", { href: "#stacje" }, "← Stacje"), h("h1", {}, station.name)),
-      h("div", { class: "actions" }, action("Zmień nazwę", rename), action("Hasło stacji", password), action("Restart", reset, { disabled: !station.online }), action("Usuń", remove, { class: "danger" }))),
+      h("div", { class: "actions" }, action("Zmień nazwę", rename), action("Rodzaj stacji", () => chooseOutlet(station)), action("Zabezpiecz hasłem", secure, { id: "secure" }), action("Wpisz własne hasło", password), action("Restart", reset, { disabled: !station.online }), action("Usuń", remove, { class: "danger" }))),
     h("section", { class: "panel" },
       h("dl", { class: "facts" }, [
         ["ID", station.id], ["Organizacja", station.org_name ?? NO_ORG], ["Model", [station.vendor, station.model].filter(Boolean).join(" ") || "–"], ["Firmware", station.firmware ?? "–"], ["Numer seryjny", station.serial ?? "–"],
-        ["Ostatni start", dateTime(station.booted_at)], ["Ostatni kontakt", dateTime(station.last_seen_at)], ["Hasło", station.has_password ? "Ustawione" : "Brak: połączy się każdy, kto zna ID stacji"],
+        ["Ostatni start", dateTime(station.booted_at)], ["Ostatni kontakt", dateTime(station.last_seen_at)], ["Wyjście", `${{ socket: "Gniazdo", cable: "Zintegrowany kabel" }[station.outlet] ?? "Nierozpoznane"}${station.outlet_manual ? " (wybrane ręcznie)" : station.outlet ? " (rozpoznane po modelu)" : ""}`], ["Prąd od instalatora", station.installer_max_a ? `${station.installer_max_a} A` : "Nie wpisano"], ["Hasło", !station.has_password ? "Brak: połączy się każdy, kto zna ID stacji" : station.password_confirmed ? "Działa, stacja się nim przedstawia" : "Nadane, ale stacja jeszcze go nie użyła. Do tego czasu nie jest wymagane"],
       ].flatMap(([dt, dd]) => [h("dt", {}, dt), h("dd", {}, dd)])),
-      connectorRows(station)),
+      connectorRows(station),
+      limitRow(station),
+      cableRow(station)),
     h("section", { class: "panel" },
       h("div", { class: "bar" }, h("h2", {}, "Ustawienia OCPP"), action("Pokaż ustawienia", () => openConfig(path), { disabled: !station.online, id: "config" })),
       h("p", { class: "hint" }, "Lista ustawień jest pobierana prosto ze stacji.")),
@@ -277,6 +377,21 @@ async function stationPage(id) {
             h("td", { class: m.kind === "error" ? "error" : "" }, `${m.action ?? "?"}${{ call: "", result: " (odpowiedź)", error: " (błąd)" }[m.kind]}`),
             h("td", { class: "code" }, m.payload))))))),
   ];
+}
+
+function showStationPassword(station, { password, sent }) {
+  const delivered = sent === "Accepted" || sent === "RebootRequired";
+  dialog.replaceChildren(h("div", { class: "rows" },
+    h("h2", {}, "Hasło stacji"),
+    h("p", {}, delivered ? "Stacja przyjęła nowe hasło. Zrestartuj ją i sprawdź w szczegółach, czy hasło działa."
+      : sent === null ? "Stacja jest offline, więc wpisz hasło w aplikacji producenta, w polu Authorization Key."
+        : "Stacja nie przyjęła hasła przez internet. Wpisz je w aplikacji producenta, w polu Authorization Key."),
+    h("dl", { class: "facts" }, h("dt", {}, "Stacja"), h("dd", {}, station.name), h("dt", {}, "Hasło"), h("dd", { class: "code", id: "station-password" }, password)),
+    h("p", { class: "hint" }, "Zapisz hasło teraz, bo portal nie pokaże go drugi raz. Stacja będzie się łączyć jak dotąd, dopóki pierwszy raz nie użyje hasła. Od tej chwili będzie ono wymagane."),
+    h("div", { class: "actions" },
+      action("Kopiuj hasło", async () => { await navigator.clipboard.writeText(password); return "Skopiowano."; }, { class: "primary" }),
+      h("button", { type: "button", onclick: () => dialog.close() }, "Zamknij"))));
+  dialog.showModal();
 }
 
 async function openConfig(path) {
@@ -468,6 +583,38 @@ const changePassword = () => openForm({
   onsubmit: (v) => api("/password", "POST", v).then(() => "Hasło zmienione."),
 });
 
+// --- Dziennik działań ---
+
+const AUDIT = [
+  ["FAILED", /^\/login$/, "Nieudane logowanie"], ["POST", /^\/login$/, "Logowanie"], ["POST", /^\/password$/, "Zmiana własnego hasła"],
+  ["POST", /^\/stations$/, "Dodanie stacji"], ["PATCH", /^\/stations\/([^/]+)$/, "Zmiana nazwy lub hasła stacji"], ["DELETE", /^\/stations\/([^/]+)$/, "Usunięcie stacji"],
+  ["POST", /^\/stations\/([^/]+)\/start$/, "Autoryzacja ładowania"], ["POST", /^\/stations\/([^/]+)\/stop$/, "Zatrzymanie ładowania"],
+  ["PUT", /^\/stations\/([^/]+)\/limit$/, "Zmiana limitu prądu"], ["PUT", /^\/stations\/([^/]+)\/cable-lock$/, "Zmiana blokady kabla"], ["POST", /^\/stations\/([^/]+)\/unlock$/, "Zwolnienie kabla"],
+  ["PUT", /^\/stations\/([^/]+)\/outlet$/, "Zmiana rodzaju stacji"], ["POST", /^\/stations\/([^/]+)\/secure$/, "Nadanie hasła stacji"], ["POST", /^\/stations\/([^/]+)\/reset$/, "Restart stacji"], ["POST", /^\/stations\/([^/]+)\/config$/, "Zmiana ustawień OCPP"],
+  ["POST", /^\/cards$/, "Dodanie karty"], ["PATCH", /^\/cards\/(\d+)$/, "Blokada lub odblokowanie karty nr"], ["DELETE", /^\/cards\/(\d+)$/, "Usunięcie karty nr"], ["PUT", /^\/cards\/(\d+)\/organization$/, "Przeniesienie karty nr"], ["DELETE", /^\/unknown-cards\/([^/]+)/, "Pominięcie nieznanej karty na stacji"],
+  ["POST", /^\/organizations$/, "Dodanie organizacji"], ["PATCH", /^\/organizations\/(\d+)$/, "Zmiana nazwy organizacji nr"], ["DELETE", /^\/organizations\/(\d+)$/, "Usunięcie organizacji nr"], ["PUT", /^\/organizations\/(\d+)\/stations$/, "Przydział stacji organizacji nr"], ["POST", /^\/organizations\/(\d+)\/users$/, "Dodanie konta w organizacji nr"],
+  ["POST", /^\/users\/(\d+)\/password$/, "Nowe hasło dla konta nr"], ["DELETE", /^\/users\/(\d+)$/, "Usunięcie konta nr"],
+];
+function auditText({ method, path }) {
+  for (const [m, pattern, label] of AUDIT) {
+    const found = m === method && pattern.exec(path);
+    if (found) return found[1] ? `${label} ${decodeURIComponent(found[1])}` : label;
+  }
+  return `${method} ${path}`;
+}
+
+async function auditPage() {
+  if (!isAdmin()) return [h("p", {}, "Ta strona jest dostępna tylko dla administratora.")];
+  const list = await api("/audit");
+  return [
+    h("h1", {}, "Dziennik działań"),
+    h("p", { class: "hint" }, "Logowania i zmiany z ostatnich 12 miesięcy. Widać 300 najnowszych."),
+    h("section", { class: "panel" }, h("div", { class: "scroll" }, h("table", {},
+      h("thead", {}, h("tr", {}, ["Czas", "Konto", "Działanie", "Adres IP"].map((t) => h("th", {}, t)))),
+      h("tbody", {}, list.map((a) => h("tr", {}, h("td", { class: "nowrap" }, dateTime(a.at)), h("td", {}, a.login), h("td", { class: a.method === "FAILED" ? "error" : "" }, auditText(a)), h("td", { class: "nowrap" }, a.ip ?? "–"))))))),
+  ];
+}
+
 // --- Widok ---
 
 let renderId = 0;
@@ -478,7 +625,7 @@ async function render(force) {
   const current = ++renderId;
   const [page, param = ""] = (location.hash.slice(1) || "stacje").split("/");
   try {
-    const content = page === "sesje" ? await sessionsPage() : page === "raport" ? await reportPage() : page === "karty" ? cardsPage() : page === "organizacje" ? organizationsPage() : page === "stacja" ? await stationPage(decodeURIComponent(param)) : stationsPage();
+    const content = page === "sesje" ? await sessionsPage() : page === "raport" ? await reportPage() : page === "karty" ? cardsPage() : page === "organizacje" ? organizationsPage() : page === "dziennik" ? await auditPage() : page === "stacja" ? await stationPage(decodeURIComponent(param)) : stationsPage();
     if (current !== renderId || !state) return;
     const focused = document.activeElement?.id;
     main.replaceChildren(...content.flat().filter(Boolean));
@@ -501,6 +648,7 @@ async function refresh() {
   }
   $("top").hidden = false;
   $("nav-orgs").hidden = !isAdmin();
+  $("nav-audit").hidden = !isAdmin();
   $("change-password").hidden = isAdmin();
   $("owner").textContent = state.account.orgName ?? "Portal wallboxów";
   if (!events) {

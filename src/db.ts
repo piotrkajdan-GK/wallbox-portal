@@ -99,8 +99,31 @@ const SCHEMA = [
   `create unique index if not exists cards_id on cards (id)`,
   `create unique index if not exists cards_org_tag on cards (coalesce(org_id, 0), id_tag)`,
   `alter table unknown_cards drop constraint if exists unknown_cards_pkey`,
+  // Limit prądu z portalu. installer_max_a to wartość ustawiona przez instalatora, której portal nie przekracza.
+  `alter table stations add column if not exists installer_max_a integer`,
+  `alter table stations add column if not exists limit_a integer`,
+  // pending: czeka na wysłanie, applied: stacja przyjęła, rejected: stacja odrzuciła.
+  `alter table stations add column if not exists limit_state text`,
+  `alter table stations add column if not exists limit_at timestamptz`,
+  // Gniazdo lub kabel wybrane ręcznie. Puste pole oznacza rozpoznanie po modelu.
+  `alter table stations add column if not exists outlet text`,
+  // Stała blokada kabla. Puste pole oznacza, że portal nie rusza ustawienia stacji.
+  `alter table stations add column if not exists cable_lock boolean`,
+  // pending: czeka na wysłanie, applied: działa, reboot: zadziała po restarcie, rejected: stacja odrzuciła lub nie zna ustawienia.
+  `alter table stations add column if not exists cable_lock_state text`,
   `create unique index if not exists unknown_cards_station_tag on unknown_cards (station_id, id_tag)`,
   `create index if not exists messages_station on messages (station_id, id)`,
+  // Hasło niepotwierdzone nie jest jeszcze wymagane. Zaczyna obowiązywać, gdy stacja pierwszy raz się nim przedstawi.
+  `alter table stations add column if not exists password_confirmed boolean not null default true`,
+  // Kto i co zmienił w portalu. Bez treści żądań, bo bywają w nich hasła.
+  `create table if not exists audit (
+    id serial primary key,
+    at timestamptz not null default now(),
+    login text not null,
+    ip text,
+    method text not null,
+    path text not null
+  )`,
 ];
 
 /** Bez adresu bazy dane trafiają do katalogu `dataDir`, a bez katalogu tylko do pamięci (testy). */

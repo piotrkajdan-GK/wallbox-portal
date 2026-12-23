@@ -1,0 +1,10 @@
+{
+	email {$ACME_EMAIL}
+	# RSA, bo część wallboxów nie obsługuje certyfikatów ECDSA.
+	key_type rsa2048
+}
+
+{$DOMAIN} {
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy portal:3000
+}
