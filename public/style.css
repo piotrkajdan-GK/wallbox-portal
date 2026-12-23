@@ -101,7 +101,11 @@ tr:last-child td { border-bottom: 0; }
 
 dialog { width: min(480px, calc(100vw - 32px)); border: 1px solid var(--line); border-radius: 10px; padding: 24px; background: var(--panel); color: var(--text); }
 dialog::backdrop { background: rgb(0 0 0 / .45); }
-form { display: grid; gap: 16px; }
+form, .stack { display: grid; gap: 16px; }
+.checks { display: grid; gap: 4px; max-height: 50vh; overflow-y: auto; }
+.check { display: flex; align-items: center; gap: 10px; min-height: 36px; font-weight: 400; }
+.check input { width: 18px; min-height: 18px; margin: 0; accent-color: var(--accent); }
+.check:has(:disabled) { color: var(--muted); }
 .error { color: var(--danger); }
 .login { max-width: 360px; margin: 12vh auto 0; width: 100%; }
 .login img { display: block; width: 220px; height: auto; }

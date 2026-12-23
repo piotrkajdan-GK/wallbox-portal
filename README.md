@@ -9,6 +9,7 @@ Co potrafi:
 - autoryzuje ładowanie kartami RFID (dodawanie, blokowanie, wykrywanie nieznanych kart),
 - zapisuje historię sesji i dziennik wszystkich komunikatów OCPP,
 - tworzy raport kWh na osobę za wybrany okres i zapisuje go do arkusza Excel,
+- dzieli stacje między organizacje z osobnymi kontami właścicieli,
 - odczytuje i zmienia ustawienia OCPP stacji,
 - ma wbudowany symulator stacji.
 
@@ -56,11 +57,22 @@ Ograniczenia darmowego planu: baza wygasa po 30 dniach od utworzenia, nie ma kop
 | Ładowanie rusza bez autoryzacji | W ustawieniach OCPP stacji sprawdź `PlugAndChargeNoAuth` |
 | Cokolwiek innego | Dziennik komunikatów w szczegółach stacji |
 
+## Organizacje i uprawnienia
+
+Administrator loguje się loginem `admin` i hasłem `ADMIN_PASSWORD`. Tworzy organizacje, przydziela im stacje i zakłada konta właścicieli.
+
+Właściciel widzi tylko swoją organizację: status stacji, start i stop ładowania, karty RFID, historię i raport. Nie ma dostępu do ustawień stacji.
+
+- Stacja należy najwyżej do jednej organizacji.
+- Karta działa tylko na stacjach swojej organizacji. Karta bez organizacji działa tylko na stacjach bez organizacji.
+- Ten sam numer karty może być dodany w kilku organizacjach niezależnie.
+- Sesja zostaje w historii organizacji, do której stacja należała w chwili startu.
+
 ## Zmienne środowiskowe
 
 | Nazwa | Znaczenie |
 | --- | --- |
-| `ADMIN_PASSWORD` | Hasło operatora. Wymagane poza trybem demo |
+| `ADMIN_PASSWORD` | Hasło administratora (login `admin`). Wymagane poza trybem demo |
 | `SESSION_SECRET` | Klucz podpisujący sesje logowania. Bez niego restart wylogowuje operatora |
 | `DATABASE_URL` | Adres PostgreSQL. Bez niego dane są zapisywane w `data/` |
 | `SIMULATOR` | `true` włącza wirtualną stację |
@@ -80,5 +92,5 @@ Osobny symulator w terminalu: `npm run simulator -- ws://localhost:3000/ocpp/ TE
 ## Przed użyciem produkcyjnym
 
 - Hasło dla każdej stacji. Bez niego połączy się każdy, kto zna jej ID.
-- Osobne konta operatorów zamiast jednego hasła.
+- Osobne konta administratorów zamiast jednego hasła `ADMIN_PASSWORD`.
 - Płatny hosting i baza z kopiami zapasowymi.

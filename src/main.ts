@@ -30,7 +30,7 @@ const server = await startServer(db, {
   simulator: demo || SIMULATOR === "true",
 });
 console.log(`\nPortal: http://localhost:${server.port}`);
-if (!ADMIN_PASSWORD) console.log(`Hasło operatora: ${password}`);
+if (!ADMIN_PASSWORD) console.log(`Login: admin, hasło: ${password}`);
 if (demo) {
   for (const ip of lanAddresses()) console.log(`Adres dla wallboxa: ws://${ip}:${server.port}${OCPP_PATH}`);
   console.log("Zostaw to okno otwarte. Zamknięcie okna wyłącza portal.\n");

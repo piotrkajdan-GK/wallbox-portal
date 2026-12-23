@@ -25,6 +25,8 @@ export const DESIRED_CONFIG: Record<string, string> = {
 };
 
 export type AuthStatus = "Accepted" | "Blocked" | "Invalid";
+/** Zamyka sesję, której końca nie znamy, na ostatnim odczycie licznika. */
+const LOST = "stopped_at = coalesce(meter_at, started_at), meter_stop = coalesce(meter_last, meter_start), stop_reason = 'Lost', power_w = null";
 type Source = "portal" | "rfid" | "unknown";
 
 interface Session {
@@ -51,7 +53,7 @@ export function hashPassword(password: string): string {
   return `${salt.toString("hex")}:${scryptSync(password, salt, 32).toString("hex")}`;
 }
 
-function verifyPassword(password: string, stored: string): boolean {
+export function verifyPassword(password: string, stored: string): boolean {
   const [salt = "", hash = ""] = stored.split(":");
   return timingSafeEqual(scryptSync(password, Buffer.from(salt, "hex"), 32), Buffer.from(hash, "hex"));
 }
@@ -296,6 +298,10 @@ export class CentralSystem extends EventEmitter {
        on conflict (station_id, connector_id) do update set status = $3, error_code = $4, info = $5, updated_at = now()`,
       [id, p.connectorId, p.status, p.errorCode === "NoError" ? null : (p.errorCode ?? null), p.info ?? null],
     );
+    // Na wolnym złączu nic się nie ładuje. Jeśli StopTransaction dotrze później, onStop poprawi dane sesji.
+    if (p.status === "Available") {
+      await this.db.query(`update transactions set ${LOST} where station_id = $1 and connector_id = $2 and stopped_at is null`, [id, p.connectorId]);
+    }
     return {};
   }
 
@@ -310,15 +316,24 @@ export class CentralSystem extends EventEmitter {
       const valid = portal.station_id === stationId && fresh;
       return { tag, status: valid ? "Accepted" : "Invalid", source: "portal" };
     }
-    const [card] = await this.db.query<{ blocked: boolean }>("select blocked from cards where id_tag = $1", [tag]);
+    const card = await this.findCard(stationId, tag);
     if (card) return { tag, status: card.blocked ? "Blocked" : "Accepted", source: "rfid" };
     if (tag && tag.length <= 20) {
       await this.db.query(
-        "insert into unknown_cards (id_tag, station_id) values ($1, $2) on conflict (id_tag) do update set station_id = $2, seen_at = now()",
+        "insert into unknown_cards (id_tag, station_id) values ($1, $2) on conflict (station_id, id_tag) do update set seen_at = now()",
         [tag, stationId],
       );
     }
     return { tag, status: "Invalid", source: "unknown" };
+  }
+
+  /** Karta działa tylko na stacjach swojej organizacji, a karta bez organizacji tylko na stacjach bez organizacji. */
+  private async findCard(stationId: string, tag: string): Promise<{ blocked: boolean } | undefined> {
+    const [card] = await this.db.query<{ blocked: boolean }>(
+      "select c.blocked from cards c join stations s on s.org_id is not distinct from c.org_id where s.id = $1 and c.id_tag = $2",
+      [stationId, tag],
+    );
+    return card;
   }
 
   private async onStart(id: string, p: Payload): Promise<Payload> {
@@ -332,8 +347,8 @@ export class CentralSystem extends EventEmitter {
     // Stacja ponawia StartTransaction, gdy nie dostanie odpowiedzi. Ta sama sesja musi dostać ten sam numer.
     const key = [id, p.connectorId, tag, startedAt.toISOString(), meterStart];
     const [created] = await this.db.query<{ id: number }>(
-      `insert into transactions (station_id, connector_id, id_tag, started_at, meter_start, source, auth_status)
-       values ($1, $2, $3, $4, $5, $6, $7) on conflict do nothing returning id`,
+      `insert into transactions (station_id, connector_id, id_tag, started_at, meter_start, source, auth_status, org_id)
+       values ($1, $2, $3, $4, $5, $6, $7, (select org_id from stations where id = $1)) on conflict do nothing returning id`,
       [...key, source, status],
     );
     if (!created) {
@@ -345,7 +360,7 @@ export class CentralSystem extends EventEmitter {
     }
     // Na złączu trwa najwyżej jedna sesja. Jeśli wcześniejsza nie ma końca, jego komunikat przepadł.
     await this.db.query(
-      `update transactions set stopped_at = coalesce(meter_at, $3), meter_stop = coalesce(meter_last, meter_start), stop_reason = 'Lost', power_w = null
+      `update transactions set ${LOST}
        where station_id = $1 and connector_id = $2 and stopped_at is null and id <> $4 and started_at <= $3`,
       [id, p.connectorId, startedAt.toISOString(), created.id],
     );
@@ -396,11 +411,11 @@ export class CentralSystem extends EventEmitter {
     );
     if (!updated.length) console.warn(`Stacja ${id}: koniec nieznanej lub już zamkniętej sesji ${p.transactionId}`);
     // Koniec sesji przyjmujemy zawsze. Inaczej stacja ponawiałaby go bez końca.
-    return p.idTag ? { idTagInfo: { status: (await this.authorizeForStop(p.idTag)) } } : {};
+    return p.idTag ? { idTagInfo: { status: await this.authorizeForStop(id, p.idTag) } } : {};
   }
 
-  private async authorizeForStop(rawTag: unknown): Promise<AuthStatus> {
-    const [card] = await this.db.query<{ blocked: boolean }>("select blocked from cards where id_tag = $1", [normalizeTag(rawTag)]);
+  private async authorizeForStop(stationId: string, rawTag: unknown): Promise<AuthStatus> {
+    const card = await this.findCard(stationId, normalizeTag(rawTag));
     if (card) return card.blocked ? "Blocked" : "Accepted";
     const [portal] = await this.db.query("select 1 from portal_tags where id_tag = $1", [normalizeTag(rawTag)]);
     return portal ? "Accepted" : "Invalid";

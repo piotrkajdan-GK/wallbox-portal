@@ -24,8 +24,8 @@ after(async () => {
   await db.close();
 });
 
-async function api(path: string, method = "GET", body?: unknown) {
-  const res = await fetch(`http://127.0.0.1:${server.port}/api${path}`, { method, headers: { cookie, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+async function api(path: string, method = "GET", body?: unknown, as = cookie) {
+  const res = await fetch(`http://127.0.0.1:${server.port}/api${path}`, { method, headers: { cookie: as, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
   return { status: res.status, body: (await res.json()) as any };
 }
 
@@ -39,6 +39,7 @@ async function until<T>(check: () => T | Promise<T>, what: string): Promise<NonN
 }
 
 const station = async (id: string) => (await api("/state")).body.stations.find((s: any) => s.id === id);
+const cardId = async (tag: string, as = cookie) => (await api("/state", "GET", undefined, as)).body.cards.find((c: any) => c.id_tag === tag).id;
 const sessions = async (id: string) => (await api("/transactions")).body.filter((t: any) => t.station_id === id);
 
 async function connect(id: string, options: { password?: string; register?: boolean } = {}) {
@@ -110,7 +111,7 @@ test("karta RFID: nieznana, dodana, zablokowana", async () => {
   assert.equal(tx.card_label, "Kierowca");
   assert.equal(await sim.tap("04a1b2c3"), "Stopped");
 
-  await api("/cards/04A1B2C3", "PATCH", { blocked: true });
+  await api(`/cards/${await cardId("04A1B2C3")}`, "PATCH", { blocked: true });
   assert.equal(await sim.tap("04a1b2c3"), "Blocked");
 });
 
@@ -239,12 +240,12 @@ test("raport sumuje kWh na osobę, trzyma się okresu i pamięta usuniętą kart
   await charge("R2", "2025-03-05T10:00:00Z", "2025-03-05T11:00:00Z", 2_250);
   await charge("R3", "2025-03-31T21:59:00Z", "2025-03-31T23:30:00Z", 4_000); // 23:59 czasu polskiego, jeszcze marzec
   await charge("R3", "2025-03-31T22:00:00Z", "2025-03-31T23:45:00Z", 9_000); // już 1 kwietnia
-  await api("/cards/R3", "DELETE");
+  await api(`/cards/${await cardId("R3")}`, "DELETE");
 
   const query = "from=2025-02-28T23:00:00Z&to=2025-03-31T22:00:00Z&tz=Europe/Warsaw";
   const { body } = await api(`/report?${query}`);
   assert.deepEqual(body, {
-    people: [{ who: "Anna", cards: ["R1", "R2"], sessions: 2, energyWh: 12_750 }, { who: "Bartek", cards: ["R3"], sessions: 1, energyWh: 4_000 }],
+    people: [{ org: "", who: "Anna", cards: ["R1", "R2"], sessions: 2, energyWh: 12_750 }, { org: "", who: "Bartek", cards: ["R3"], sessions: 1, energyWh: 4_000 }],
     energyWh: 16_750,
     sessions: 3,
   });
@@ -254,4 +255,138 @@ test("raport sumuje kWh na osobę, trzyma się okresu i pamięta usuniętą kart
   assert.equal(bytes.subarray(0, 2).toString(), "PK");
   if (process.env.REPORT_FILE) (await import("node:fs")).writeFileSync(process.env.REPORT_FILE, bytes);
   assert.equal((await api("/report?from=2025-03-02&to=2025-03-01")).status, 400);
+});
+
+async function login(name: string, password: string) {
+  const res = await fetch(`http://127.0.0.1:${server.port}/api/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ login: name, password }) });
+  return res.ok ? res.headers.get("set-cookie")!.split(";")[0]! : undefined;
+}
+
+async function organization(name: string, stationIds: string[]) {
+  const { id } = (await api("/organizations", "POST", { name })).body;
+  assert.equal((await api(`/organizations/${id}/stations`, "PUT", { stationIds })).status, 200);
+  const user = (await api(`/organizations/${id}/users`, "POST", { login: `${name}@Test.pl` })).body;
+  return { id, ...user, cookie: (await login(user.login, user.password))! };
+}
+
+test("organizacje: właściciel widzi i obsługuje tylko swoje stacje, karty i raport", async () => {
+  const simA = await connect("ORG-A");
+  const simB = await connect("ORG-B");
+  await ready("ORG-A");
+  await ready("ORG-B");
+  const a = await organization("Alfa", ["ORG-A"]);
+  const b = await organization("Beta", ["ORG-B"]);
+  const asA = (path: string, method?: string, body?: unknown) => api(path, method, body, a.cookie);
+  const asB = (path: string, method?: string, body?: unknown) => api(path, method, body, b.cookie);
+
+  const stateA = (await asA("/state")).body;
+  assert.deepEqual(stateA.stations.map((s: any) => s.id), ["ORG-A"]);
+  assert.deepEqual(stateA.cards, []);
+  for (const key of ["organizations", "unknownStations", "simulator", "ocppUrls"]) assert.equal(key in stateA, false, key);
+
+  // Nieznana karta trafia tylko do organizacji, na której stacji ją przyłożono.
+  assert.equal(await simA.tap("WSPOLNA"), "Invalid");
+  assert.equal((await asA("/state")).body.unknownCards.length, 1);
+  assert.equal((await asB("/state")).body.unknownCards.length, 0);
+
+  // Właściciel nie może wskazać cudzej organizacji: pole orgId jest ignorowane.
+  assert.equal((await asA("/cards", "POST", { idTag: "WSPOLNA", label: "Anna z Alfy", orgId: b.id })).status, 201);
+  assert.equal((await asB("/state")).body.cards.length, 0);
+  assert.equal(await simB.tap("WSPOLNA"), "Invalid");
+  assert.equal((await asB("/cards", "POST", { idTag: "WSPOLNA", label: "Anna z Bety" })).status, 201);
+
+  await simA.plug();
+  assert.equal(await simA.tap("WSPOLNA"), "Accepted");
+  const tx = (await asA("/state")).body.stations[0].transactions[0];
+  assert.equal(tx.card_label, "Anna z Alfy");
+
+  // Cudze zasoby zachowują się jak nieistniejące.
+  const cardA = await cardId("WSPOLNA", a.cookie);
+  assert.equal((await asB("/stations/ORG-A/start", "POST", { connectorId: 1 })).status, 404);
+  assert.equal((await asB("/stations/ORG-A/stop", "POST", { transactionId: tx.id })).status, 404);
+  assert.equal((await asB(`/cards/${cardA}`, "PATCH", { blocked: true })).status, 404);
+  assert.equal((await asB(`/cards/${cardA}`, "DELETE")).status, 404);
+  assert.equal((await asB("/unknown-cards/ORG-A/WSPOLNA", "DELETE")).status, 404);
+  assert.equal((await asB("/transactions")).body.length, 0);
+
+  // Blokada w jednej organizacji nie dotyczy drugiej.
+  const cardB = await cardId("WSPOLNA", b.cookie);
+  await asB(`/cards/${cardB}`, "PATCH", { blocked: true });
+  assert.equal(await simB.tap("WSPOLNA"), "Blocked");
+
+  assert.equal((await api(`/organizations/${a.id}/stations`, "PUT", { stationIds: [] })).status, 409); // trwa ładowanie
+  assert.equal((await asA("/stations/ORG-A/stop", "POST", { transactionId: tx.id })).body.status, "Accepted");
+  await until(async () => (await asA("/transactions")).body[0].stopped_at, "koniec");
+
+  const query = "from=2026-01-01&to=2099-01-01";
+  const report = (await asA(`/report?${query}&org=${b.id}`)).body; // próba podejrzenia Bety
+  assert.deepEqual(report.people.map((p: any) => [p.org, p.who]), [["Alfa", "Anna z Alfy"]]);
+  assert.equal((await asB(`/report?${query}&org=all`)).body.sessions, 0);
+  assert.equal((await api(`/report?${query}&org=${a.id}`)).body.sessions, 1);
+  const file = await fetch(`http://127.0.0.1:${server.port}/api/report.xlsx?${query}&org=all`, { headers: { cookie: a.cookie } });
+  assert.equal(file.status, 200);
+  if (process.env.REPORT_FILE) (await import("node:fs")).writeFileSync(process.env.REPORT_FILE + ".org.xlsx", Buffer.from(await file.arrayBuffer()));
+
+  // Po przeniesieniu stacji historia zostaje w poprzedniej organizacji.
+  await api(`/organizations/${a.id}/stations`, "PUT", { stationIds: [] });
+  assert.equal((await api(`/organizations/${b.id}/stations`, "PUT", { stationIds: ["ORG-A", "ORG-B"] })).status, 200);
+  assert.equal((await asA("/state")).body.stations.length, 0);
+  assert.equal((await asA("/transactions")).body.length, 1);
+  assert.equal((await asB("/transactions")).body.length, 0);
+  assert.equal((await api(`/organizations/${a.id}/stations`, "PUT", { stationIds: ["ORG-A"] })).status, 409);
+  assert.equal((await api(`/organizations/${a.id}`, "DELETE")).status, 409);
+});
+
+test("właściciel nie ma dostępu do funkcji administratora", async () => {
+  await connect("GUARD");
+  const { id, cookie: owner } = await organization("Gamma", ["GUARD"]);
+  const forbidden: [string, string][] = [
+    ["/organizations", "POST"], [`/organizations/${id}`, "PATCH"], [`/organizations/${id}`, "DELETE"], [`/organizations/${id}/stations`, "PUT"],
+    [`/organizations/${id}/users`, "POST"], ["/users/1/password", "POST"], ["/users/1", "DELETE"], ["/cards/1/organization", "PUT"],
+    ["/stations", "POST"], ["/stations/GUARD", "PATCH"], ["/stations/GUARD", "DELETE"], ["/stations/GUARD/reset", "POST"],
+    ["/stations/GUARD/config", "GET"], ["/stations/GUARD/config", "POST"], ["/stations/GUARD/messages", "GET"], ["/simulator/plug", "POST"],
+  ];
+  for (const [path, method] of forbidden) assert.equal((await api(path, method, method === "GET" ? undefined : {}, owner)).status, 403, `${method} ${path}`);
+});
+
+test("konto właściciela: zmiana hasła, nowe hasło i usunięcie kończą stare sesje", async () => {
+  const o = await organization("Delta", []);
+  const status = async (as: string) => (await api("/state", "GET", undefined, as)).status;
+  const userId = (await api("/state")).body.organizations.find((x: any) => x.id === o.id).users[0].id;
+  // Podmiana numeru konta w ciasteczku unieważnia podpis.
+  assert.equal(await status(o.cookie.replace(/=\d+/, "=admin")), 401);
+  assert.equal(await status(o.cookie.replace(/=\d+/, `=${userId - 1}`)), 401);
+
+  assert.equal((await api("/password", "POST", { current: "zle", next: "nowe-haslo-123" }, o.cookie)).status, 400);
+  assert.equal((await api("/password", "POST", { current: o.password, next: "nowe-haslo-123" }, o.cookie)).status, 200);
+  assert.equal(await status(o.cookie), 401);
+  assert.equal(await login(o.login, o.password), undefined);
+  const second = (await login("DELTA@test.pl", "nowe-haslo-123"))!;
+  assert.equal(await status(second), 200);
+  const reset = (await api(`/users/${userId}/password`, "POST")).body;
+  assert.equal(await status(second), 401);
+  const third = (await login(o.login, reset.password))!;
+  await api(`/users/${userId}`, "DELETE");
+  assert.equal(await status(third), 401);
+  assert.equal((await api(`/organizations/${o.id}/users`, "POST", { login: "Admin" })).status, 400);
+});
+
+test("administrator przenosi kartę do organizacji", async () => {
+  const sim = await connect("MOVE");
+  await ready("MOVE");
+  await api("/cards", "POST", { idTag: "PRZENOSNA", label: "Celina" });
+  assert.equal(await sim.tap("PRZENOSNA"), "Accepted");
+  const o = await organization("Epsilon", ["MOVE"]);
+  assert.equal(await sim.tap("PRZENOSNA"), "Invalid");
+  assert.equal((await api(`/cards/${await cardId("PRZENOSNA")}/organization`, "PUT", { orgId: o.id })).status, 200);
+  assert.equal(await sim.tap("PRZENOSNA"), "Accepted");
+  assert.equal((await api("/state", "GET", undefined, o.cookie)).body.cards[0].label, "Celina");
+});
+
+test("wolne złącze zamyka osieroconą sesję", async () => {
+  const sim = await connect("ORPHAN");
+  await ready("ORPHAN");
+  await sim.send("StartTransaction", { connectorId: 1, idTag: "X9", meterStart: 5, timestamp: new Date().toISOString() });
+  await sim.send("StatusNotification", { connectorId: 1, status: "Available", errorCode: "NoError" });
+  assert.equal((await sessions("ORPHAN"))[0].stop_reason, "Lost");
 });

@@ -75,6 +75,31 @@ const SCHEMA = [
   )`,
   // Po usunięciu karty historia i raporty nadal pokazują, kto ładował.
   `alter table transactions add column if not exists deleted_card_label text`,
+
+  // Organizacje. Brak org_id oznacza stację, kartę lub sesję spoza organizacji, widoczną tylko dla administratora.
+  `create table if not exists organizations (
+    id serial primary key,
+    name text not null unique,
+    created_at timestamptz not null default now()
+  )`,
+  `create table if not exists users (
+    id serial primary key,
+    login text not null unique,
+    password_hash text not null,
+    org_id integer not null references organizations(id) on delete cascade,
+    created_at timestamptz not null default now()
+  )`,
+  `alter table stations add column if not exists org_id integer references organizations(id)`,
+  // Sesja zapamiętuje organizację z chwili startu, więc przeniesienie stacji nie przenosi historii.
+  `alter table transactions add column if not exists org_id integer references organizations(id)`,
+  // Ta sama karta może należeć do kilku organizacji, dlatego numer karty nie jest już kluczem.
+  `alter table cards add column if not exists id serial`,
+  `alter table cards add column if not exists org_id integer references organizations(id)`,
+  `alter table cards drop constraint if exists cards_pkey`,
+  `create unique index if not exists cards_id on cards (id)`,
+  `create unique index if not exists cards_org_tag on cards (coalesce(org_id, 0), id_tag)`,
+  `alter table unknown_cards drop constraint if exists unknown_cards_pkey`,
+  `create unique index if not exists unknown_cards_station_tag on unknown_cards (station_id, id_tag)`,
   `create index if not exists messages_station on messages (station_id, id)`,
 ];
 
