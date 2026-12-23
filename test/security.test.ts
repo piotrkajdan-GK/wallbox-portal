@@ -51,34 +51,12 @@ function attempt(id: string, key?: Buffer): Promise<number> {
   });
 }
 
-test("hasło nadane z portalu obowiązuje dopiero, gdy stacja go użyje", async () => {
+test("stacja z hasłem z wcześniejszej wersji łączy się z hasłem i bez niego", async () => {
   await api("/stations", "POST", { id: "SEJF" });
-  const sim = new SimulatedStation({ url: `ws://127.0.0.1:${server.port}/ocpp/`, id: "SEJF", reconnectMs: 20 });
-  stations.push(sim);
-  sim.connect();
-  await until(async () => (await station("SEJF")).online, "połączenie");
-
-  const { password, sent } = (await api("/stations/SEJF/secure", "POST")).body;
-  assert.match(password, /^[0-9A-F]{40}$/);
-  assert.equal(sent, "Accepted");
-  assert.equal((await station("SEJF")).password_confirmed, false);
-  assert.ok(!JSON.stringify((await api("/stations/SEJF/messages")).body).includes(password), "hasło nie trafia do dziennika");
-
-  sim.dropConnection();
-  await until(async () => (await station("SEJF")).password_confirmed, "potwierdzenie hasła");
-  assert.equal(await attempt("SEJF"), 401);
-  assert.equal(await attempt("SEJF", Buffer.from("zle-haslo-zle-haslo")), 401);
-});
-
-test("stacja, która nie używa hasła, nie traci połączenia, a hasło może przyjść jako bajty", async () => {
-  await api("/stations", "POST", { id: "BAJTY" });
-  const { password, sent } = (await api("/stations/BAJTY/secure", "POST")).body;
-  assert.equal(sent, null);
-  assert.equal(await attempt("BAJTY"), 101);
-  assert.equal((await station("BAJTY")).password_confirmed, false);
-  assert.equal(await attempt("BAJTY", Buffer.from(password, "hex")), 101);
-  assert.equal(await attempt("BAJTY"), 401);
-  assert.equal(await attempt("BAJTY", Buffer.from(password)), 101);
+  await db.query("update stations set password_hash = 'aa:bb', password_confirmed = true where id = 'SEJF'");
+  assert.equal(await attempt("SEJF"), 101);
+  assert.equal(await attempt("SEJF", Buffer.from("dawne-haslo-stacji")), 101);
+  assert.equal(await attempt("OBCA"), 404);
 });
 
 test("dziennik działań zapisuje zmiany i logowania, ale nie odczyty", async () => {

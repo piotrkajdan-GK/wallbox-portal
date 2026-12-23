@@ -56,6 +56,10 @@ Opis krok po kroku jest w pliku [INSTRUKCJA-SERWER.md](INSTRUKCJA-SERWER.md). In
 3. Przyłóż kartę, dodaj ją w portalu i przyłóż ponownie. Potem zablokuj kartę i sprawdź odmowę.
 4. Wyłącz na chwilę Wi-Fi w trakcie ładowania i sprawdź, czy sesja ma na końcu poprawną energię.
 
+### Zmiana ID stacji
+
+Administrator poprawia ID przyciskiem „Edytuj” przy stacji. Sesje, limity i logi zostają. Stacja łączy się ponownie dopiero wtedy, gdy ma to samo ID w swojej aplikacji. ID nie można zmienić, gdy połączona stacja ładuje auto.
+
 ### Gdy coś nie działa
 
 | Objaw | Co sprawdzić |
@@ -80,7 +84,7 @@ Role są wzorowane na [Zaptec](https://docs.zaptec.com/docs/roles-and-permission
 | Limit prądu, blokada kabla, logi stacji | tak | nie | tak |
 | Prąd od instalatora, rodzaj stacji, ustawienia OCPP, restart | nie | nie | tak |
 
-Własne ładowania użytkownika to te, które uruchomił w portalu, i te z karty przypisanej do jego konta. Serwis nie widzi w portalu, kto ładuje, ale logi stacji zawierają numery kart. Hasło stacji zmienia tylko administrator.
+Własne ładowania użytkownika to te, które uruchomił w portalu, i te z karty przypisanej do jego konta. Serwis nie widzi w portalu, kto ładuje, ale logi stacji zawierają numery kart.
 
 - Stacja należy najwyżej do jednej organizacji.
 - Karta działa tylko na stacjach swojej organizacji. Karta bez organizacji działa tylko na stacjach bez organizacji.
@@ -126,6 +130,7 @@ Działanie na prawdziwej stacji podwójnej nie zostało sprawdzone. Symulator za
 Przy stacji z gniazdem administrator i właściciel mają suwak „Zostaw kabel zablokowany w gnieździe” oraz przycisk „Zwolnij kabel”. Suwak ustawia klucz OCPP `UnlockConnectorOnEVSideDisconnect`, a przycisk wysyła `UnlockConnector`.
 
 - Rygiel zamyka się dopiero przy ładowaniu, więc blokada zaczyna działać od następnej sesji. Po zwolnieniu kabla jest tak samo.
+- [TeltoCharge w trybie AUTO](https://wiki.teltonika-energy.com/view/Functionalities) trzyma kabel zablokowany, dopóki drugi koniec jest podłączony do auta. Najpierw trzeba odłączyć auto.
 - OCPP nie podaje, czy stacja ma gniazdo. Portal rozpoznaje kody modeli Morek i część kodów Teltoniki, a w pozostałych przypadkach wybiera administrator („Rodzaj stacji”).
 - [Morek](https://wiki.morek.eu/en/support/solutions/articles/204000076461-useful-ocpp-keys-for-smart-ac-charger) opisuje ten klucz dla modeli z gniazdem i zaleca restart po zmianie większości ustawień. Teltonika też ma go na liście, ale nie wiadomo, czy odpowiada opcji „Cable lock” z jej aplikacji.
 
@@ -152,7 +157,7 @@ Osobny symulator w terminalu: `npm run simulator -- ws://localhost:3000/ocpp/ TE
 
 ## Bezpieczeństwo
 
-- **Hasła stacji.** „Zabezpiecz hasłem” nadaje stacji losowy `AuthorizationKey` i próbuje go do niej wysłać. Hasło jest wymagane dopiero od chwili, gdy stacja pierwszy raz się nim przedstawi, więc nadanie hasła nie odcina stacji.
+- **Stacje.** Portal rozpoznaje stację tylko po ID. Kto zna adres serwera i ID stacji, może się pod nią podszyć i wysłać fałszywe ładowania, więc nie publikuj numerów stacji.
 - **Dziennik działań.** Administrator widzi logowania i zmiany z adresem IP, z ostatnich 12 miesięcy. Haseł w nim nie ma.
 - **Logowanie.** 10 nieudanych prób na konto i 50 na adres IP w ciągu kwadransa.
 

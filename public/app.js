@@ -68,7 +68,7 @@ function toast(message) {
   $("toast").textContent = message;
   $("toast").hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => ($("toast").hidden = true), 6000);
+  toastTimer = setTimeout(() => ($("toast").hidden = true), Math.max(6000, message.length * 90));
 }
 
 /** Przycisk, który blokuje się na czas pracy i pokazuje błąd. */
@@ -254,7 +254,10 @@ function cableRow(station) {
   };
   const unlock = async (connectorId) => {
     const { status } = await api(`${path}/unlock`, "POST", { connectorId });
-    return { Unlocked: "Kabel zwolniony.", UnlockFailed: "Stacja nie zdołała zwolnić kabla.", NotSupported: "Stacja nie obsługuje zdalnego zwolnienia kabla." }[status] ?? `Odpowiedź stacji: ${status}`;
+    const connected = !["Available", "Unavailable", undefined].includes(station.connectors.find((c) => c.connector_id === connectorId)?.status);
+    const unlocked = connected ? "Stacja potwierdziła zwolnienie, ale kabel jest nadal podłączony do auta i może się od razu zablokować. Odłącz go najpierw od auta i kliknij jeszcze raz."
+      : "Stacja potwierdziła zwolnienie. Wyjmij kabel teraz.";
+    return { Unlocked: unlocked, UnlockFailed: "Stacja próbowała zwolnić kabel, ale rygiel się nie otworzył. Dociśnij wtyczkę i spróbuj jeszcze raz.", NotSupported: "Stacja nie obsługuje zdalnego zwolnienia kabla." }[status] ?? `Odpowiedź stacji: ${status}`;
   };
   const note = LOCK_NOTE[station.cable_lock_state];
   return h("div", { class: "connector" },
@@ -340,8 +343,17 @@ const addStation = (id = "") => openForm({
 const editStation = (station) => openForm({
   title: "Edytuj stację",
   submit: "Zapisz",
-  fields: [{ name: "name", label: "Nazwa", value: station.name, required: true, max: 80 }, { ...ADDRESS, value: station.address, hint: undefined }],
-  onsubmit: (v) => api(`/stations/${encodeURIComponent(station.id)}`, "PATCH", v).then(() => "Zapisano dane stacji."),
+  fields: [
+    { name: "name", label: "Nazwa", value: station.name, required: true, max: 80 },
+    { ...ADDRESS, value: station.address, hint: undefined },
+    ...(state.simulators?.[station.id] ? [] : [{ name: "id", label: "ID stacji (Charge point ID)", value: station.id, required: true, max: 64, hint: "Musi być takie samo jak w ustawieniach wallboxa. Po zmianie stacja połączy się dopiero, gdy przedstawi się nowym ID. Historia zostaje." }]),
+  ],
+  onsubmit: async (v) => {
+    await api(`/stations/${encodeURIComponent(station.id)}`, "PATCH", v);
+    if (!v.id || v.id.trim() === station.id) return "Zapisano dane stacji.";
+    if (location.hash.startsWith("#stacja/")) location.hash = `#stacja/${encodeURIComponent(v.id.trim())}`;
+    return "Zapisano nowe ID. Stacja połączy się, gdy będzie miała je w ustawieniach.";
+  },
 });
 
 const addCard = (idTag = "", orgId) => openForm({
@@ -385,6 +397,7 @@ function limitProblem(station) {
 
 const logsLink = (station) => h("a", { class: "button plain", id: `logs-${station.id}`, href: `/api/stations/${encodeURIComponent(station.id)}/logs.txt?tz=${encodeURIComponent(timeZone)}`, download: "" }, "Pobierz logi");
 
+const stationKey = (s) => `station-${s.id}`;
 function stationPanel(s) {
   const [kind, label] = stationStatus(s);
   const title = [
@@ -393,7 +406,7 @@ function stationPanel(s) {
       limitProblem(s) && h("span", { class: "error" }, "Limit prądu nie działa")),
     h("span", { class: "state" }, label),
   ];
-  return fold(s.id, title, () => [
+  return fold(stationKey(s), title, () => [
     h("div", { class: "bar" },
       h("p", { class: "hint" }, [orgName(s), s.vendor, s.model].filter(Boolean).join(", ")),
       managesStation() && h("div", { class: "actions" },
@@ -408,9 +421,8 @@ function stationPanel(s) {
 let firstView = true;
 function stationsPage() {
   // Jedyną stację pokazujemy od razu w całości.
-  if (firstView && state.stations.length === 1) unfolded.add(state.stations[0].id);
+  if (firstView && state.stations.length === 1) unfolded.add(stationKey(state.stations[0]));
   firstView = false;
-  const unprotected = state.stations.filter((s) => !state.simulators?.[s.id] && !(s.has_password && s.password_confirmed));
   return [
     h("div", { class: "bar" }, h("h1", {}, "Stacje"), isAdmin() && action("Dodaj stację", () => addStation(), { id: "add-station" })),
     state.unknownStations?.length > 0 && h("section", { class: "panel notice" },
@@ -420,8 +432,6 @@ function stationsPage() {
         action("Dodaj tę stację", () => addStation(s.id)))))),
     state.stations.map(stationPanel),
     state.stations.length === 0 && h("p", { class: "empty" }, isAdmin() ? "Nie ma jeszcze żadnej stacji. Wpisz w wallboxie adres serwera podany niżej, a stacja sama się tu zgłosi." : "Twoja organizacja nie ma jeszcze przydzielonych stacji. Przydziela je administrator."),
-    isAdmin() && unprotected.length > 0 && h("p", { class: "hint" }, "Bez działającego hasła, więc ktoś mógłby się pod nie podszyć: ",
-      unprotected.flatMap((s, i) => [i > 0 && ", ", h("a", { href: `#stacja/${encodeURIComponent(s.id)}` }, s.name)]), ". Hasło nadasz w szczegółach stacji."),
     isAdmin() && fold("connect", h("span", { class: "title" }, "Jak podłączyć wallbox"), () => [
       h("dl", { class: "facts" },
         h("dt", {}, "Adres serwera OCPP"), h("dd", { class: "code" }, state.ocppUrls.map((url) => h("div", {}, url))),
@@ -437,12 +447,8 @@ async function stationPage(id) {
   const station = state.stations.find((s) => s.id === id);
   if (!station || !is("admin", "service")) return [h("p", {}, "Nie ma takiej stacji. ", h("a", { href: "#stacje" }, "Wróć do listy"))];
   const path = `/stations/${encodeURIComponent(id)}`;
-  const messages = await api(`${path}/messages`);
+  const messages = unfolded.has("log") ? await api(`${path}/messages`) : [];
 
-  const secure = async () => {
-    if (station.has_password && !confirm("Nadać stacji nowe hasło? Obecne przestanie działać.")) return;
-    showStationPassword(station, await api(`${path}/secure`, "POST"));
-  };
   const remove = async () => {
     if (!confirm(`Usunąć stację ${station.name}?`)) return;
     await api(path, "DELETE");
@@ -456,11 +462,11 @@ async function stationPage(id) {
 
   return [
     h("div", { class: "bar" }, h("div", {}, h("a", { href: "#stacje" }, "← Stacje"), h("h1", {}, station.name)),
-      h("div", { class: "actions" }, isAdmin() && action("Edytuj", () => editStation(station), { id: "edit" }), action("Rodzaj stacji", () => chooseOutlet(station)), isAdmin() && action("Zabezpiecz hasłem", secure, { id: "secure" }), logsLink(station), action("Restart", reset, { disabled: !station.online }), isAdmin() && action("Usuń", remove, { class: "danger" }))),
+      h("div", { class: "actions" }, isAdmin() && action("Edytuj", () => editStation(station), { id: "edit" }), action("Rodzaj stacji", () => chooseOutlet(station)), logsLink(station), action("Restart", reset, { disabled: !station.online }), isAdmin() && action("Usuń", remove, { class: "danger" }))),
     h("section", { class: "panel" },
       h("dl", { class: "facts" }, [
         ["ID", station.id], ["Adres", station.address ?? "Nie wpisano"], ["Organizacja", station.org_name ?? NO_ORG], ["Model", [station.vendor, station.model].filter(Boolean).join(" ") || "–"], ["Firmware", station.firmware ?? "–"], ["Numer seryjny", station.serial ?? "–"],
-        ["Ostatni start", dateTime(station.booted_at)], ["Ostatni kontakt", dateTime(station.last_seen_at)], ["Wyjście", `${{ socket: "Gniazdo", cable: "Zintegrowany kabel" }[station.outlet] ?? "Nierozpoznane"}${station.outlet_manual ? " (wybrane ręcznie)" : station.outlet ? " (rozpoznane po modelu)" : ""}`], ["Prąd od instalatora", station.installer_max_a ? `${station.installer_max_a} A` : "Nie wpisano"], ["Hasło", !station.has_password ? "Brak: połączy się każdy, kto zna ID stacji" : station.password_confirmed ? "Działa, stacja się nim przedstawia" : "Nadane, ale stacja jeszcze go nie użyła. Do tego czasu nie jest wymagane"],
+        ["Ostatni start", dateTime(station.booted_at)], ["Ostatni kontakt", dateTime(station.last_seen_at)], ["Wyjście", `${{ socket: "Gniazdo", cable: "Zintegrowany kabel" }[station.outlet] ?? "Nierozpoznane"}${station.outlet_manual ? " (wybrane ręcznie)" : station.outlet ? " (rozpoznane po modelu)" : ""}`], ["Prąd od instalatora", station.installer_max_a ? `${station.installer_max_a} A` : "Nie wpisano"],
       ].flatMap(([dt, dd]) => [h("dt", {}, dt), h("dd", {}, dd)])),
       connectorRows(station),
       limitRow(station),
@@ -468,8 +474,7 @@ async function stationPage(id) {
     h("section", { class: "panel" },
       h("div", { class: "bar" }, h("h2", {}, "Ustawienia OCPP"), action("Pokaż ustawienia", () => openConfig(path), { disabled: !station.online, id: "config" })),
       h("p", { class: "hint" }, "Lista ustawień jest pobierana prosto ze stacji.")),
-    h("section", { class: "panel" },
-      h("h2", {}, "Dziennik komunikatów"),
+    fold("log", h("span", { class: "title" }, h("b", {}, "Dziennik komunikatów")), () => [
       messages.length === 0 ? h("p", { class: "empty" }, "Stacja nie wysłała jeszcze żadnego komunikatu.")
         : h("div", { class: "scroll" }, h("table", { class: "log" },
           h("thead", {}, h("tr", {}, ["Czas", "Kierunek", "Komunikat", "Treść"].map((t) => h("th", {}, t)))),
@@ -477,23 +482,9 @@ async function stationPage(id) {
             h("td", { class: "nowrap" }, dateTime(m.at)),
             h("td", { class: "nowrap" }, m.direction === "in" ? "od stacji" : "do stacji"),
             h("td", { class: m.kind === "error" ? "error" : "" }, `${m.action ?? "?"}${{ call: "", result: " (odpowiedź)", error: " (błąd)" }[m.kind]}`),
-            h("td", { class: "code" }, m.payload))))))),
+            h("td", { class: "code" }, m.payload)))))),
+    ]),
   ];
-}
-
-function showStationPassword(station, { password, sent }) {
-  const delivered = sent === "Accepted" || sent === "RebootRequired";
-  dialog.replaceChildren(h("div", { class: "rows" },
-    h("h2", {}, "Hasło stacji"),
-    h("p", {}, delivered ? "Stacja przyjęła nowe hasło. Zrestartuj ją i sprawdź w szczegółach, czy hasło działa."
-      : sent === null ? "Stacja jest offline, więc wpisz hasło w aplikacji producenta, w polu Authorization Key."
-        : "Stacja nie przyjęła hasła przez internet. Wpisz je w aplikacji producenta, w polu Authorization Key."),
-    h("dl", { class: "facts" }, h("dt", {}, "Stacja"), h("dd", {}, station.name), h("dt", {}, "Hasło"), h("dd", { class: "code", id: "station-password" }, password)),
-    h("p", { class: "hint" }, "Zapisz hasło teraz, bo portal nie pokaże go drugi raz. Stacja będzie się łączyć jak dotąd, dopóki pierwszy raz nie użyje hasła. Od tej chwili będzie ono wymagane."),
-    h("div", { class: "actions" },
-      action("Kopiuj hasło", async () => { await navigator.clipboard.writeText(password); return "Skopiowano."; }, { class: "primary" }),
-      h("button", { type: "button", onclick: () => dialog.close() }, "Zamknij"))));
-  dialog.showModal();
 }
 
 async function openConfig(path) {
@@ -666,7 +657,8 @@ function editOrganization(org) {
       ...INVOICE(org),
     ],
     onsubmit: async (v) => {
-      await api(org ? `/organizations/${org.id}` : "/organizations", org ? "PATCH" : "POST", v);
+      const saved = await api(org ? `/organizations/${org.id}` : "/organizations", org ? "PATCH" : "POST", v);
+      if (!org) unfolded.add(orgKey(saved.id));
       return org ? "Zapisano organizację." : "Organizacja dodana. Teraz przydziel jej stacje i dodaj właściciela.";
     },
   });
@@ -744,6 +736,7 @@ const assignStations = (org) => openForm({
   },
 });
 
+const orgKey = (id) => `org-${id}`;
 function organizationsPage() {
   return [
     h("div", { class: "bar" }, h("h1", {}, "Organizacje"), action("Dodaj organizację", () => editOrganization(), { id: "add-org" })),
@@ -755,8 +748,12 @@ function organizationsPage() {
         await api(`/organizations/${org.id}`, "DELETE");
         return "Organizacja usunięta.";
       };
-      return h("section", { class: "panel" },
-        h("div", { class: "bar" }, h("h2", {}, org.name), h("div", { class: "actions" }, action("Edytuj", () => editOrganization(org), { class: "quiet", id: `edit-org-${org.id}` }), action("Usuń", remove, { class: "quiet danger" }))),
+      const title = [
+        h("span", { class: "title" }, h("b", {}, org.name), h("span", { class: "hint" }, `Stacje: ${stations.length}, konta: ${org.users.length}`)),
+        (endsSoon(org) || org.renewal_requested_at) && h("span", { class: "state error" }, org.renewal_requested_at ? "Prosi o przedłużenie" : daysLeft(org) < 0 ? "Subskrypcja po terminie" : `Subskrypcja do ${day(org.sub_to)}`),
+      ].filter(Boolean);
+      return fold(orgKey(org.id), title, () => [
+        h("div", { class: "bar" }, h("p", { class: "hint" }, `Karty RFID: ${state.cards.filter((c) => c.org_id === org.id).length}`), h("div", { class: "actions" }, action("Dodaj kartę", () => addCard("", org.id)), action("Edytuj", () => editOrganization(org), { id: `edit-org-${org.id}` }), action("Usuń", remove, { class: "quiet danger" }))),
         h("div", { class: "connector" },
           h("div", {}, h("p", { class: "hint" }, "Subskrypcja"), h("p", { class: endsSoon(org) ? "error" : "" }, subscriptionText(org)),
             org.renewal_requested_at && h("p", { class: "hint" }, `Właściciel poprosił o przedłużenie ${minute(org.renewal_requested_at)}`)),
@@ -766,15 +763,13 @@ function organizationsPage() {
         h("div", { class: "connector" },
           h("div", {}, h("p", { class: "hint" }, "Stacje"), h("p", {}, stations.map((s) => s.name).join(", ") || "Brak przydzielonych stacji")),
           action("Przydziel stacje", () => assignStations(org), { id: `assign-${org.id}` })),
-        h("div", { class: "connector" },
-          h("div", {}, h("p", { class: "hint" }, "Karty RFID"), h("p", {}, String(state.cards.filter((c) => c.org_id === org.id).length))),
-          action("Dodaj kartę", () => addCard("", org.id))),
-        h("div", { class: "connector" }, h("p", { class: "hint" }, "Konta"), action("Dodaj konto", () => addAccount(org), { id: `account-${org.id}` })),
+        h("div", { class: "connector" }, h("div", {}, h("p", { class: "hint" }, "Konta"), h("p", { class: "hint" }, "Hasła są zaszyfrowane i nikt nie może ich odczytać. Gdy ktoś zgubi hasło, nadaj nowe. Portal pokaże je raz.")), action("Dodaj konto", () => addAccount(org), { id: `account-${org.id}` })),
         org.users.length > 0 && h("div", { class: "rows" }, org.users.map((u) => h("div", { class: "bar" },
           h("p", {}, h("span", { class: "code" }, u.login), h("span", { class: "hint" }, `, ${ROLE[u.role].toLowerCase()}`)),
           h("div", { class: "actions" },
-            action("Nowe hasło", async () => { if (confirm(`Wygenerować nowe hasło dla ${u.login}? Obecne przestanie działać.`)) showPassword(await api(`/users/${u.id}/password`, "POST")); }, { class: "quiet" }),
-            action("Usuń konto", async () => { if (confirm(`Usunąć konto ${u.login}?`)) await api(`/users/${u.id}`, "DELETE"); }, { class: "quiet danger" }))))));
+            action("Nadaj nowe hasło", async () => { if (confirm(`Wygenerować nowe hasło dla ${u.login}? Obecne przestanie działać.`)) showPassword(await api(`/users/${u.id}/password`, "POST")); }, { id: `password-${u.id}` }),
+            action("Usuń konto", async () => { if (confirm(`Usunąć konto ${u.login}?`)) await api(`/users/${u.id}`, "DELETE"); }, { class: "quiet danger" }))))),
+      ].filter(Boolean));
     }),
   ];
 }
@@ -796,7 +791,7 @@ const AUDIT = [
   ["POST", /^\/stations$/, "Dodanie stacji"], ["PATCH", /^\/stations\/([^/]+)$/, "Zmiana danych stacji"], ["DELETE", /^\/stations\/([^/]+)$/, "Usunięcie stacji"],
   ["POST", /^\/stations\/([^/]+)\/start$/, "Autoryzacja ładowania"], ["POST", /^\/stations\/([^/]+)\/stop$/, "Zatrzymanie ładowania"],
   ["PUT", /^\/stations\/([^/]+)\/limit$/, "Zmiana limitu prądu"], ["PUT", /^\/stations\/([^/]+)\/connectors\/(\d+)\/limit$/, "Zmiana limitu prądu"], ["PUT", /^\/stations\/([^/]+)\/cable-lock$/, "Zmiana blokady kabla"], ["POST", /^\/stations\/([^/]+)\/unlock$/, "Zwolnienie kabla"],
-  ["PUT", /^\/stations\/([^/]+)\/outlet$/, "Zmiana rodzaju stacji"], ["POST", /^\/stations\/([^/]+)\/secure$/, "Nadanie hasła stacji"], ["POST", /^\/stations\/([^/]+)\/reset$/, "Restart stacji"], ["POST", /^\/stations\/([^/]+)\/config$/, "Zmiana ustawień OCPP"],
+  ["PUT", /^\/stations\/([^/]+)\/outlet$/, "Zmiana rodzaju stacji"], ["POST", /^\/stations\/([^/]+)\/secure$/, "Nadanie hasła stacji (funkcja usunięta)"], ["POST", /^\/stations\/([^/]+)\/reset$/, "Restart stacji"], ["POST", /^\/stations\/([^/]+)\/config$/, "Zmiana ustawień OCPP"],
   ["POST", /^\/cards$/, "Dodanie karty"], ["PATCH", /^\/cards\/(\d+)$/, "Zmiana karty nr"], ["DELETE", /^\/cards\/(\d+)$/, "Usunięcie karty nr"], ["PUT", /^\/cards\/(\d+)\/organization$/, "Przeniesienie karty nr"], ["DELETE", /^\/unknown-cards\/([^/]+)/, "Pominięcie nieznanej karty na stacji"],
   ["POST", /^\/organizations$/, "Dodanie organizacji"], ["PATCH", /^\/organizations\/(\d+)$/, "Zmiana danych organizacji nr"], ["DELETE", /^\/organizations\/(\d+)$/, "Usunięcie organizacji nr"], ["PUT", /^\/organizations\/(\d+)\/stations$/, "Przydział stacji organizacji nr"], ["POST", /^\/organizations\/(\d+)\/users$/, "Dodanie konta w organizacji nr"],
   ["POST", /^\/organizations\/(\d+)\/renew$/, "Przedłużenie subskrypcji organizacji nr"], ["PUT", /^\/profile$/, "Zmiana danych do faktury"], ["POST", /^\/profile\/renewal$/, "Prośba o przedłużenie subskrypcji"],
@@ -912,6 +907,10 @@ $("logout").addEventListener("click", async () => {
   await api("/logout", "POST").catch(() => {});
   showLogin();
 });
-addEventListener("hashchange", () => render(true));
+addEventListener("hashchange", () => {
+  // Po powrocie do zakładki wszystko jest znowu zwinięte.
+  unfolded.clear();
+  render(true);
+});
 setInterval(() => { if (state && !dialog.open) render(); }, 30_000);
 refresh();

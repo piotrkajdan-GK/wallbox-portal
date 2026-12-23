@@ -64,19 +64,7 @@ Zacznij od jednej stacji, najlepiej w biurze.
 2. Zapisz i zrestartuj stację. W portalu powinna być online.
 3. Uruchom i zatrzymaj jedno ładowanie.
 
-## 6. Hasło dla każdej stacji
-
-Bez hasła każdy, kto zna numer stacji, może się pod nią podszyć. Portal wymienia takie stacje na dole strony „Stacje”.
-
-1. Otwórz szczegóły stacji i kliknij **Zabezpiecz hasłem**. Zapisz hasło, bo portal pokaże je tylko raz.
-2. Jeśli stacja nie przyjęła hasła, wpisz je w aplikacji producenta. [Morek](https://morek.freshdesk.com/en/support/solutions/articles/204000001150) ma tam pole Authorization Key.
-3. Zrestartuj stację. Gdy hasło działa, w szczegółach widać „Działa, stacja się nim przedstawia”.
-
-Do czasu, aż stacja pierwszy raz użyje hasła, łączy się jak dotąd. Nadanie hasła jej nie odetnie.
-
-**Teltonika:** jej [dokumentacja](https://wiki.teltonika-energy.com/view/OCPP_1.6_JSON_guide) podaje, że `SecurityProfile` ma domyślnie wartość 0, a przy połączeniu przez internet zaleca 2 lub 3. Jeśli po restarcie hasło nie jest potwierdzone, w „Ustawieniach OCPP” zmień `SecurityProfile` na 2 i zrestartuj stację. Zrób to przy stacji, z aplikacją pod ręką, bo przy problemie z certyfikatem może się nie połączyć. Nie sprawdzaliśmy tego jeszcze na prawdziwej stacji.
-
-## 7. Kopie zapasowe
+## 6. Kopie zapasowe
 
 Kopia bazy powstaje codziennie w `/opt/wallbox-portal/kopie` i zostaje tam 30 dni. **Te kopie leżą na tym samym serwerze**, więc nie pomogą po awarii dysku ani włamaniu. Kopiuj ten katalog i plik `.env` codziennie w inne miejsce, na przykład na firmowy NAS. Kopie zawierają dane klientów, więc miejsce docelowe też musi być chronione.
 

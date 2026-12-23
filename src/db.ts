@@ -117,7 +117,7 @@ const SCHEMA = [
   `alter table stations add column if not exists cable_lock_state text`,
   `create unique index if not exists unknown_cards_station_tag on unknown_cards (station_id, id_tag)`,
   `create index if not exists messages_station on messages (station_id, id)`,
-  // Hasło niepotwierdzone nie jest jeszcze wymagane. Zaczyna obowiązywać, gdy stacja pierwszy raz się nim przedstawi.
+  // password_hash i password_confirmed zostały po dawnych hasłach stacji. Portal już ich nie używa.
   `alter table stations add column if not exists password_confirmed boolean not null default true`,
   // Kto i co zmienił w portalu. Bez treści żądań, bo bywają w nich hasła.
   `create table if not exists audit (
@@ -161,6 +161,13 @@ const SCHEMA = [
   `alter table organizations add column if not exists sub_from date`,
   `alter table organizations add column if not exists sub_to date`,
   `alter table organizations add column if not exists renewal_requested_at timestamptz`,
+  // Zmiana ID stacji przenosi za nią złącza, sesje i logi. Starsze bazy mają klucze obce bez tej reguły.
+  `do $$ declare k record; begin
+    for k in select conrelid::regclass as tab, conname, pg_get_constraintdef(oid) as def from pg_constraint
+      where contype = 'f' and confrelid = 'stations'::regclass and confupdtype <> 'c' loop
+      execute format('alter table %s drop constraint %I, add constraint %I %s on update cascade', k.tab, k.conname, k.conname, k.def);
+    end loop;
+  end $$`,
 ];
 
 /** Bez adresu bazy dane trafiają do katalogu `dataDir`, a bez katalogu tylko do pamięci (testy). */

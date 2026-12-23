@@ -190,7 +190,7 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
     const scope = inScope(scopeOf(res));
     const [stations, connectors, transactions, cards, unknownCards, organizations, users] = await Promise.all([
       db.query(
-        `select s.id, s.name, s.address, s.vendor, s.model, s.firmware, s.serial, s.booted_at, s.last_seen_at, s.installer_max_a, s.limit_a, s.limit_state, s.limit_at, s.outlet, s.cable_lock, s.cable_lock_state, s.org_id, o.name as org_name, s.password_hash is not null as has_password, s.password_confirmed
+        `select s.id, s.name, s.address, s.vendor, s.model, s.firmware, s.serial, s.booted_at, s.last_seen_at, s.installer_max_a, s.limit_a, s.limit_state, s.limit_at, s.outlet, s.cable_lock, s.cable_lock_state, s.org_id, o.name as org_name
          from stations s left join organizations o on o.id = s.org_id where $1::boolean or s.org_id is not distinct from $2::int order by s.name, s.id`,
         scope,
       ),
@@ -563,8 +563,8 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
   api.post("/stations/:id/config", only("service"), async (req, res) => {
     await requireStation(res, req.params.id);
     const key = text(req.body?.key, "Klucz", 50);
-    // Zmiana hasła stacji mogłaby odciąć ją od serwera, więc robi to tylko administrator.
-    if (/^AuthorizationKey$/i.test(key) && accountOf(res).role !== "admin") throw new HttpError(403, "Hasło stacji zmienia tylko administrator");
+    // Klucz logowania stacji zmienia tylko administrator, bo inny serwer mógłby go wymagać.
+    if (/^AuthorizationKey$/i.test(key) && accountOf(res).role !== "admin") throw new HttpError(403, "Klucz AuthorizationKey zmienia tylko administrator");
     const value = String(req.body?.value ?? "").slice(0, 500);
     res.json(await central.call(req.params.id, "ChangeConfiguration", { key, value }));
   });
@@ -738,11 +738,9 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
   // --- Stacje ---
 
   api.post("/stations", async (req, res) => {
-    const id = text(req.body?.id, "ID stacji", 64);
-    if (!isStationId(id)) throw new HttpError(400, "ID stacji może zawierać litery, cyfry i znaki . _ : -");
+    const id = stationId(req.body?.id);
     const name = optionalText(req.body?.name, 80) ?? id;
-    const password = stationPassword(req.body?.password);
-    const added = await db.query("insert into stations (id, name, address, password_hash) values ($1, $2, $3, $4) on conflict do nothing returning id", [id, name, optionalText(req.body?.address, 200) ?? null, password && hashPassword(password)]);
+    const added = await db.query("insert into stations (id, name, address) values ($1, $2, $3) on conflict do nothing returning id", [id, name, optionalText(req.body?.address, 200) ?? null]);
     if (!added.length) throw new HttpError(409, "Stacja o tym ID już istnieje");
     describe(res, name === id ? id : `${name} (${id})`);
     central.unknownStations.delete(id);
@@ -751,9 +749,23 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
   });
 
   api.patch("/stations/:id", async (req, res) => {
-    await requireStation(res, req.params.id);
-    if (req.body?.name !== undefined) await db.query("update stations set name = $2 where id = $1", [req.params.id, text(req.body.name, "Nazwa", 80)]);
-    if (req.body?.address !== undefined) await db.query("update stations set address = $2 where id = $1", [req.params.id, optionalText(req.body.address, 200) ?? null]);
+    const { id } = req.params;
+    await requireStation(res, id);
+    if (req.body?.name !== undefined) await db.query("update stations set name = $2 where id = $1", [id, text(req.body.name, "Nazwa", 80)]);
+    if (req.body?.address !== undefined) await db.query("update stations set address = $2 where id = $1", [id, optionalText(req.body.address, 200) ?? null]);
+    const newId = req.body?.id === undefined ? id : stationId(req.body.id);
+    describe(res, id);
+    if (newId !== id) {
+      if (options.simulators?.has(id)) throw new HttpError(409, "ID wirtualnej stacji nie można zmienić");
+      if ((await db.query("select 1 from stations where id = $1", [newId])).length) throw new HttpError(409, "Stacja o tym ID już istnieje");
+      const open = await db.query("select 1 from transactions where station_id = $1 and stopped_at is null", [id]);
+      if (open.length && central.isOnline(id)) throw new HttpError(409, "Na tej stacji trwa ładowanie. Zakończ je, a potem zmień ID.");
+      await db.query("update stations set id = $2 where id = $1", [id, newId]);
+      // Połączenie działa jeszcze pod starym ID. Stacja wróci, gdy przedstawi się nowym.
+      central.disconnect(id);
+      central.unknownStations.delete(newId);
+      describe(res, `ID ${id} → ${newId}`);
+    }
     central.emit("change");
     res.json({ ok: true });
   });
@@ -765,11 +777,6 @@ export function createPortal(db: Db, central: CentralSystem, options: PortalOpti
     await db.query("delete from stations where id = $1", [req.params.id]);
     central.emit("change");
     res.json({ ok: true });
-  });
-
-  api.post("/stations/:id/secure", async (req, res) => {
-    await requireStation(res, req.params.id);
-    res.json(await central.secure(req.params.id));
   });
 
   // --- Dziennik działań ---
@@ -898,9 +905,8 @@ function subscription(body: any): [string | null, string | null] {
   return [from, to];
 }
 
-/** Puste hasło oznacza stację bez hasła. Wiki Teltoniki podaje 32-40 znaków dla AuthorizationKey. */
-function stationPassword(value: unknown): string | null {
-  if (value === undefined || value === null || value === "") return null;
-  if (typeof value !== "string" || value.length < 16 || value.length > 40) throw new HttpError(400, "Hasło stacji musi mieć od 16 do 40 znaków");
-  return value;
+function stationId(value: unknown): string {
+  const id = text(value, "ID stacji", 64);
+  if (!isStationId(id)) throw new HttpError(400, "ID stacji może zawierać litery, cyfry i znaki . _ : -");
+  return id;
 }

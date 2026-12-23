@@ -43,9 +43,9 @@ const station = async (id: string) => (await api("/state")).body.stations.find((
 const cardId = async (tag: string, as = cookie) => (await api("/state", "GET", undefined, as)).body.cards.find((c: any) => c.id_tag === tag).id;
 const sessions = async (id: string) => (await api("/transactions")).body.filter((t: any) => t.station_id === id);
 
-async function connect(id: string, options: { password?: string; register?: boolean; model?: string; connectors?: number } = {}) {
-  if (options.register !== false) assert.equal((await api("/stations", "POST", { id, password: options.password })).status, 201);
-  const sim = new SimulatedStation({ url: `ws://127.0.0.1:${server.port}/ocpp/`, id, password: options.password, ...(options.model && { model: options.model }), connectors: options.connectors ?? 1, speed: 3600, meterIntervalMs: 50, reconnectMs: 50 });
+async function connect(id: string, options: { register?: boolean; model?: string; connectors?: number } = {}) {
+  if (options.register !== false) assert.equal((await api("/stations", "POST", { id })).status, 201);
+  const sim = new SimulatedStation({ url: `ws://127.0.0.1:${server.port}/ocpp/`, id, ...(options.model && { model: options.model }), connectors: options.connectors ?? 1, speed: 3600, meterIntervalMs: 50, reconnectMs: 50 });
   stations.push(sim);
   sim.connect();
   return sim;
@@ -163,18 +163,6 @@ test("nieznana stacja czeka na dodanie, a po dodaniu łączy się sama", async (
   await until(async () => (await api("/state")).body.unknownStations.some((s: any) => s.id === "NOWA"), "zgłoszenie");
   await api("/stations", "POST", { id: "NOWA", name: "Garaż" });
   await ready("NOWA");
-});
-
-test("hasło stacji jest sprawdzane", async () => {
-  const password = "0123456789abcdef0123456789abcdef";
-  const good = await connect("HASLO", { password });
-  await ready("HASLO");
-  good.close();
-  const bad = new SimulatedStation({ url: `ws://127.0.0.1:${server.port}/ocpp/`, id: "HASLO", password: "zle-haslo-zle-haslo" });
-  stations.push(bad);
-  const refused = new Promise((resolve) => bad.once("refused", resolve));
-  bad.connect();
-  assert.equal(await refused, 401);
 });
 
 test("po zerwaniu połączenia sesja trwa dalej", async () => {

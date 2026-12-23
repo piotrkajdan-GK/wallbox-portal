@@ -66,21 +66,6 @@ export async function verifyPassword(password: string, stored: string): Promise<
   return timingSafeEqual(await scryptAsync(password, Buffer.from(salt, "hex"), 32), Buffer.from(hash, "hex"));
 }
 
-/** 40 znaków szesnastkowych mieści się w limicie OCPP i w zakresie 32-40 znaków, który podaje Teltonika. */
-export function newStationPassword(): string {
-  return randomBytes(20).toString("hex").toUpperCase();
-}
-
-/** Sprawdza nagłówek Basic. Część stacji wysyła klucz jako tekst, a część jako bajty zapisane w nim szesnastkowo. */
-async function validStationAuth(header: string | undefined, id: string, stored: string): Promise<boolean> {
-  const [scheme, encoded = ""] = (header ?? "").split(" ");
-  const decoded = Buffer.from(encoded, "base64");
-  const separator = Buffer.from(`${id}:`);
-  if (scheme?.toLowerCase() !== "basic" || !decoded.subarray(0, separator.length).equals(separator)) return false;
-  const key = decoded.subarray(separator.length);
-  return (await verifyPassword(key.toString(), stored)) || (key.length === 20 && (await verifyPassword(key.toString("hex").toUpperCase(), stored)));
-}
-
 /** Klucza stacji nie zapisujemy w dzienniku. */
 function redact(payload: any): unknown {
   if (payload?.key === "AuthorizationKey") return { ...payload, value: "***" };
@@ -146,29 +131,19 @@ export class CentralSystem extends EventEmitter {
 
   async handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
     socket.on("error", () => socket.destroy());
-    const reject = (status: string, header = "") => {
-      socket.end(`HTTP/1.1 ${status}\r\n${header}Connection: close\r\nContent-Length: 0\r\n\r\n`);
+    const reject = (status: string) => {
+      socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
     };
     const id = stationIdFromUrl(req.url ?? "");
     if (!id) return reject("404 Not Found");
 
-    const [station] = await this.db.query<{ password_hash: string | null; password_confirmed: boolean }>("select password_hash, password_confirmed from stations where id = $1", [id]);
+    const [station] = await this.db.query("select 1 from stations where id = $1", [id]);
     if (!station) {
       if (this.unknownStations.size < MAX_UNKNOWN_STATIONS || this.unknownStations.has(id)) {
         this.unknownStations.set(id, new Date());
         this.emit("change");
       }
       return reject("404 Not Found");
-    }
-    if (station.password_hash) {
-      const ok = await validStationAuth(req.headers.authorization, id, station.password_hash);
-      if (ok && !station.password_confirmed) {
-        await this.db.query("update stations set password_confirmed = true where id = $1 and password_hash = $2", [id, station.password_hash]);
-      }
-      if (!ok && station.password_confirmed) {
-        console.warn(`Stacja ${id}: błędne hasło`);
-        return reject("401 Unauthorized", 'WWW-Authenticate: Basic realm="ocpp"\r\n');
-      }
     }
     this.wss.handleUpgrade(req, socket, head, (ws) => this.accept(id, ws));
   }
@@ -556,24 +531,6 @@ export class CentralSystem extends EventEmitter {
 
   async remoteStop(stationId: string, transactionId: number): Promise<string> {
     return String((await this.call(stationId, "RemoteStopTransaction", { transactionId })).status);
-  }
-
-  /**
-   * Nadaje stacji nowe hasło i próbuje je do niej wysłać. Do czasu, aż stacja się nim przedstawi, wpuszczamy ją po staremu,
-   * bo nie każda stacja zaczyna używać hasła od razu i nie wolno jej odciąć od serwera.
-   */
-  async secure(stationId: string): Promise<{ password: string; sent: string | null }> {
-    const password = newStationPassword();
-    await this.db.query("update stations set password_hash = $2, password_confirmed = false where id = $1", [stationId, hashPassword(password)]);
-    this.emit("change");
-    if (!this.isOnline(stationId)) return { password, sent: null };
-    try {
-      const { status } = await this.call(stationId, "ChangeConfiguration", { key: "AuthorizationKey", value: password });
-      return { password, sent: String(status) };
-    } catch (err) {
-      if (err instanceof OcppError) return { password, sent: "Rejected" };
-      throw err;
-    }
   }
 
   disconnect(stationId: string): void {

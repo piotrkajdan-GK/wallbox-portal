@@ -210,3 +210,39 @@ test("subskrypcja i dane do faktury: terminy ustawia administrator, właściciel
   // Właściciel widzi w danych tylko swoją organizację.
   assert.doesNotMatch(JSON.stringify(await state(owner)), /@role\.pl/);
 });
+
+test("zmiana ID stacji zachowuje historię, a stacja łączy się pod nowym", async () => {
+  const sim = await connect("POMYLKA");
+  await connect("ZAJETE");
+  const org = await organization("poprawka", ["POMYLKA"]);
+  const [owner, service] = [await org.account("owner"), await org.account("service")];
+  await api("/cards", "POST", { idTag: "P1", label: "Karta" }, owner);
+  await api("/stations/POMYLKA/limit", "PUT", { installerMaxA: 16, limitA: 10 });
+  await charge(sim, "P1");
+  await sim.tap("P-NIEZNANA");
+  const change = (id: string, as = admin, from = "POMYLKA") => api(`/stations/${from}`, "PATCH", { id }, as);
+  assert.equal((await change("DOBRE", owner)).status, 403);
+  assert.equal((await change("DOBRE", service)).status, 403);
+  assert.equal((await change("ZAJETE")).status, 409);
+  assert.equal((await change("zły numer")).status, 400);
+  await sim.plug();
+  await sim.tap("P1");
+  assert.equal((await change("DOBRE")).status, 409); // trwa ładowanie
+  await sim.tap("P1");
+  await sim.unplug();
+
+  assert.equal((await change("DOBRE")).status, 200);
+  await until(async () => (await state()).unknownStations.some((s: any) => s.id === "POMYLKA"), "stare ID jest nieznane");
+  sim.close();
+  const s = (await state(owner)).stations[0];
+  assert.deepEqual([s.id, s.limit_a, s.connectors.length], ["DOBRE", 10, 1]);
+  assert.equal((await state(owner)).unknownCards[0].station_id, "DOBRE");
+  assert.deepEqual((await api("/transactions", "GET", undefined, owner)).body.map((t: any) => t.station_id), ["DOBRE", "DOBRE"]);
+  assert.ok((await api("/stations/DOBRE/messages")).body.length > 0);
+
+  const fixed = new SimulatedStation({ url: `ws://127.0.0.1:${server.port}/ocpp/`, id: "DOBRE", reconnectMs: 50 });
+  stations.push(fixed);
+  fixed.connect();
+  await until(() => fixed.limitA === 10, "limit pod nowym ID");
+  assert.ok((await api("/audit")).body.some((a: any) => a.detail === "ID POMYLKA → DOBRE"));
+});
