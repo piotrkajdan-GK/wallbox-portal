@@ -105,6 +105,10 @@ const SCHEMA = [
   // pending: czeka na wysłanie, applied: stacja przyjęła, rejected: stacja odrzuciła.
   `alter table stations add column if not exists limit_state text`,
   `alter table stations add column if not exists limit_at timestamptz`,
+  // Osobny limit złącza w stacji z kilkoma złączami. Znaczenie pól takie samo jak przy stacji.
+  `alter table connectors add column if not exists limit_a integer`,
+  `alter table connectors add column if not exists limit_state text`,
+  `alter table connectors add column if not exists limit_at timestamptz`,
   // Gniazdo lub kabel wybrane ręcznie. Puste pole oznacza rozpoznanie po modelu.
   `alter table stations add column if not exists outlet text`,
   // Stała blokada kabla. Puste pole oznacza, że portal nie rusza ustawienia stacji.
@@ -124,6 +128,39 @@ const SCHEMA = [
     method text not null,
     path text not null
   )`,
+  // Czytelny opis zmiany, na przykład nazwa karty albo okres pobranego raportu.
+  `alter table audit add column if not exists detail text`,
+  `alter table stations add column if not exists address text`,
+  // Od kiedy stacja należy do organizacji. Wcześniejsze logi mogą zawierać karty poprzedniej organizacji, więc jej nie pokazujemy.
+  `alter table stations add column if not exists org_at timestamptz`,
+  `update stations set org_at = now() where org_id is not null and org_at is null`,
+  // Role: owner (właściciel), user (użytkownik), service (serwis).
+  `alter table users add column if not exists role text not null default 'owner'`,
+  // Posiadacz karty i jego konto w portalu. Sesja zapamiętuje konto z chwili startu.
+  `alter table cards add column if not exists holder text`,
+  `alter table cards add column if not exists user_id integer references users(id) on delete set null`,
+  `alter table portal_tags add column if not exists user_id integer references users(id) on delete set null`,
+  `alter table transactions add column if not exists user_id integer references users(id) on delete set null`,
+  // Para do deleted_card_label. Obie kolumny zapamiętują też dane karty sprzed zmiany posiadacza.
+  `alter table transactions add column if not exists deleted_card_holder text`,
+  // Historia zostaje po usunięciu karty, dlatego nie ma tu kluczy obcych.
+  `create table if not exists card_history (
+    id serial primary key,
+    card_id integer not null,
+    org_id integer,
+    at timestamptz not null default now(),
+    login text not null,
+    change text not null
+  )`,
+  `create index if not exists card_history_card on card_history (card_id, id)`,
+  // Dane do faktury i okres subskrypcji.
+  `alter table organizations add column if not exists invoice_name text`,
+  `alter table organizations add column if not exists nip text`,
+  `alter table organizations add column if not exists invoice_address text`,
+  `alter table organizations add column if not exists invoice_email text`,
+  `alter table organizations add column if not exists sub_from date`,
+  `alter table organizations add column if not exists sub_to date`,
+  `alter table organizations add column if not exists renewal_requested_at timestamptz`,
 ];
 
 /** Bez adresu bazy dane trafiają do katalogu `dataDir`, a bez katalogu tylko do pamięci (testy). */

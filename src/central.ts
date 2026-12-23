@@ -302,6 +302,7 @@ export class CentralSystem extends EventEmitter {
     this.later(500, async () => {
       await this.configure(session).catch((err) => console.warn(`Stacja ${id}: ustawienia: ${err.message}`));
       await this.sendLimit(id);
+      await this.sendConnectorLimits(id);
       await this.sendCableLock(id);
     });
     return { status: "Accepted", currentTime: new Date().toISOString(), interval: HEARTBEAT_S };
@@ -318,23 +319,25 @@ export class CentralSystem extends EventEmitter {
   }
 
   /**
-   * Wysyła stacji limit prądu zapisany w bazie albo go usuwa. Stacja może zgubić limit po restarcie, więc wołamy to po każdym jej starcie.
+   * Wysyła limit prądu zapisany w bazie albo go usuwa. Stacja może zgubić limit po restarcie, więc wołamy to po każdym jej starcie.
+   * Złącze 0 oznacza całą stację, czyli sumę wszystkich złączy.
    *
    * TeltoCharge stosuje limit tylko z ChargePointMaxProfile na najwyższym poziomie stosu. Inne profile przyjmuje, ale ignoruje:
    * https://community.teltonika.lt/t/teltocharge-evc16150-fw-v1-16-4-ocpp-txdefaultprofile-txprofile-accepted-but-not-applied/22369
    */
-  async sendLimit(stationId: string): Promise<void> {
-    const [station] = await this.db.query<{ limit_a: number | null; limit_state: string | null }>("select limit_a, limit_state from stations where id = $1", [stationId]);
-    if (!station || (station.limit_a === null && station.limit_state === null) || !this.isOnline(stationId)) return;
-    const limit = station.limit_a;
+  async sendLimit(stationId: string, connectorId = 0): Promise<void> {
+    const [table, where] = connectorId === 0 ? ["stations", "id = $1 and $2::int = 0"] : ["connectors", "station_id = $1 and connector_id = $2::int"];
+    const [saved] = await this.db.query<{ limit_a: number | null; limit_state: string | null }>(`select limit_a, limit_state from ${table} where ${where}`, [stationId, connectorId]);
+    if (!saved || (saved.limit_a === null && saved.limit_state === null) || !this.isOnline(stationId)) return;
+    const limit = saved.limit_a;
     let accepted: boolean;
     try {
       if (limit === null) {
         // "Unknown" znaczy, że stacja nie ma już tego profilu, czyli limit i tak nie działa.
-        const { status } = await this.call(stationId, "ClearChargingProfile", { id: LIMIT_PROFILE_ID });
+        const { status } = await this.call(stationId, "ClearChargingProfile", { id: LIMIT_PROFILE_ID + connectorId });
         accepted = status === "Accepted" || status === "Unknown";
       } else {
-        accepted = await this.setMaxProfile(stationId, limit);
+        accepted = await this.setLimitProfile(stationId, connectorId, limit);
       }
     } catch (err) {
       // Rozłączenie lub brak odpowiedzi: limit czeka na kolejne połączenie. Błąd zwrócony przez stację to odmowa.
@@ -343,10 +346,18 @@ export class CentralSystem extends EventEmitter {
     }
     // Warunek na limit_a chroni przed nadpisaniem stanu, gdy operator zdążył wpisać inną wartość.
     await this.db.query(
-      "update stations set limit_state = $3, limit_at = now() where id = $1 and limit_a is not distinct from $2::int",
-      [stationId, limit, accepted ? (limit === null ? null : "applied") : "rejected"],
+      `update ${table} set limit_state = $4, limit_at = now() where ${where} and limit_a is not distinct from $3::int`,
+      [stationId, connectorId, limit, accepted ? (limit === null ? null : "applied") : "rejected"],
     );
     this.emit("change");
+  }
+
+  private async sendConnectorLimits(stationId: string): Promise<void> {
+    const limited = await this.db.query<{ connector_id: number }>(
+      "select connector_id from connectors where station_id = $1 and connector_id > 0 and limit_state is not null order by connector_id",
+      [stationId],
+    );
+    for (const { connector_id } of limited) await this.sendLimit(stationId, connector_id);
   }
 
   /** Uzgadnia ze stacją stałą blokadę kabla zapisaną w bazie. */
@@ -372,16 +383,17 @@ export class CentralSystem extends EventEmitter {
     this.emit("change");
   }
 
-  private async setMaxProfile(stationId: string, limit: number): Promise<boolean> {
+  /** Według OCPP limit całej stacji to ChargePointMaxProfile na złączu 0, a limit jednego złącza to TxDefaultProfile na tym złączu. */
+  private async setLimitProfile(stationId: string, connectorId: number, limit: number): Promise<boolean> {
     const { configurationKey } = await this.call(stationId, "GetConfiguration", { key: ["ChargeProfileMaxStackLevel"] });
     const stackLevel = Number.parseInt(configurationKey?.[0]?.value, 10) || 0;
     const send = async (kind: Payload, schedule: Payload) => {
       const { status } = await this.call(stationId, "SetChargingProfile", {
-        connectorId: 0,
+        connectorId,
         csChargingProfiles: {
-          chargingProfileId: LIMIT_PROFILE_ID,
+          chargingProfileId: LIMIT_PROFILE_ID + connectorId,
           stackLevel,
-          chargingProfilePurpose: "ChargePointMaxProfile",
+          chargingProfilePurpose: connectorId === 0 ? "ChargePointMaxProfile" : "TxDefaultProfile",
           ...kind,
           chargingSchedule: { ...schedule, chargingRateUnit: "A", chargingSchedulePeriod: [{ startPeriod: 0, limit }] },
         },
@@ -410,18 +422,18 @@ export class CentralSystem extends EventEmitter {
   }
 
   /** Jedyne miejsce, w którym zapada decyzja, czy dany identyfikator może ładować. */
-  private async authorize(stationId: string, rawTag: unknown, at: Date): Promise<{ tag: string; status: AuthStatus; source: Source }> {
+  private async authorize(stationId: string, rawTag: unknown, at: Date): Promise<{ tag: string; status: AuthStatus; source: Source; userId?: number | null }> {
     const tag = normalizeTag(rawTag);
-    const [portal] = await this.db.query<{ station_id: string; created_at: Date }>("select station_id, created_at from portal_tags where id_tag = $1", [tag]);
+    const [portal] = await this.db.query<{ station_id: string; created_at: Date; user_id: number | null }>("select station_id, created_at, user_id from portal_tags where id_tag = $1", [tag]);
     if (portal) {
       // Zegar stacji bywa przestawiony, a sesja może dotrzeć z opóźnieniem, więc wystarczy, że zgadza się jeden z czasów.
       const issued = new Date(portal.created_at).getTime();
       const fresh = [Date.now(), at.getTime()].some((t) => Math.abs(t - issued) <= PORTAL_TAG_VALID_MS);
       const valid = portal.station_id === stationId && fresh;
-      return { tag, status: valid ? "Accepted" : "Invalid", source: "portal" };
+      return { tag, status: valid ? "Accepted" : "Invalid", source: "portal", userId: portal.user_id };
     }
     const card = await this.findCard(stationId, tag);
-    if (card) return { tag, status: card.blocked ? "Blocked" : "Accepted", source: "rfid" };
+    if (card) return { tag, status: card.blocked ? "Blocked" : "Accepted", source: "rfid", userId: card.user_id };
     if (tag && tag.length <= 20) {
       await this.db.query(
         "insert into unknown_cards (id_tag, station_id) values ($1, $2) on conflict (station_id, id_tag) do update set seen_at = now()",
@@ -432,9 +444,9 @@ export class CentralSystem extends EventEmitter {
   }
 
   /** Karta działa tylko na stacjach swojej organizacji, a karta bez organizacji tylko na stacjach bez organizacji. */
-  private async findCard(stationId: string, tag: string): Promise<{ blocked: boolean } | undefined> {
-    const [card] = await this.db.query<{ blocked: boolean }>(
-      "select c.blocked from cards c join stations s on s.org_id is not distinct from c.org_id where s.id = $1 and c.id_tag = $2",
+  private async findCard(stationId: string, tag: string): Promise<{ blocked: boolean; user_id: number | null } | undefined> {
+    const [card] = await this.db.query<{ blocked: boolean; user_id: number | null }>(
+      "select c.blocked, c.user_id from cards c join stations s on s.org_id is not distinct from c.org_id where s.id = $1 and c.id_tag = $2",
       [stationId, tag],
     );
     return card;
@@ -446,14 +458,14 @@ export class CentralSystem extends EventEmitter {
     }
     const startedAt = parseTime(p.timestamp);
     const meterStart = Math.round(p.meterStart);
-    const { tag, status, source } = await this.authorize(id, p.idTag, startedAt);
+    const { tag, status, source, userId } = await this.authorize(id, p.idTag, startedAt);
 
     // Stacja ponawia StartTransaction, gdy nie dostanie odpowiedzi. Ta sama sesja musi dostać ten sam numer.
     const key = [id, p.connectorId, tag, startedAt.toISOString(), meterStart];
     const [created] = await this.db.query<{ id: number }>(
-      `insert into transactions (station_id, connector_id, id_tag, started_at, meter_start, source, auth_status, org_id)
-       values ($1, $2, $3, $4, $5, $6, $7, (select org_id from stations where id = $1)) on conflict do nothing returning id`,
-      [...key, source, status],
+      `insert into transactions (station_id, connector_id, id_tag, started_at, meter_start, source, auth_status, user_id, org_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, (select org_id from stations where id = $1)) on conflict do nothing returning id`,
+      [...key, source, status, userId ?? null],
     );
     if (!created) {
       const [existing] = await this.db.query<{ id: number; auth_status: AuthStatus }>(
@@ -534,9 +546,9 @@ export class CentralSystem extends EventEmitter {
   }
 
   /** Autoryzuje ładowanie z portalu. Każda autoryzacja dostaje jednorazowy identyfikator ważny 10 minut. */
-  async remoteStart(stationId: string, connectorId: number): Promise<string> {
+  async remoteStart(stationId: string, connectorId: number, userId?: number): Promise<string> {
     const tag = `PORTAL${randomBytes(7).toString("hex").toUpperCase()}`; // 20 znaków, limit OCPP
-    await this.db.query("insert into portal_tags (id_tag, station_id, connector_id) values ($1, $2, $3)", [tag, stationId, connectorId]);
+    await this.db.query("insert into portal_tags (id_tag, station_id, connector_id, user_id) values ($1, $2, $3, $4)", [tag, stationId, connectorId, userId ?? null]);
     const { status } = await this.call(stationId, "RemoteStartTransaction", { connectorId, idTag: tag });
     if (status !== "Accepted") await this.db.query("delete from portal_tags where id_tag = $1", [tag]);
     return String(status);

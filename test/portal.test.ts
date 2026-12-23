@@ -43,9 +43,9 @@ const station = async (id: string) => (await api("/state")).body.stations.find((
 const cardId = async (tag: string, as = cookie) => (await api("/state", "GET", undefined, as)).body.cards.find((c: any) => c.id_tag === tag).id;
 const sessions = async (id: string) => (await api("/transactions")).body.filter((t: any) => t.station_id === id);
 
-async function connect(id: string, options: { password?: string; register?: boolean; model?: string } = {}) {
+async function connect(id: string, options: { password?: string; register?: boolean; model?: string; connectors?: number } = {}) {
   if (options.register !== false) assert.equal((await api("/stations", "POST", { id, password: options.password })).status, 201);
-  const sim = new SimulatedStation({ url: `ws://127.0.0.1:${server.port}/ocpp/`, id, password: options.password, ...(options.model && { model: options.model }), speed: 3600, meterIntervalMs: 50, reconnectMs: 50 });
+  const sim = new SimulatedStation({ url: `ws://127.0.0.1:${server.port}/ocpp/`, id, password: options.password, ...(options.model && { model: options.model }), connectors: options.connectors ?? 1, speed: 3600, meterIntervalMs: 50, reconnectMs: 50 });
   stations.push(sim);
   sim.connect();
   return sim;
@@ -123,7 +123,7 @@ test("sesja bez autoryzacji jest zatrzymywana, nawet gdy stacja sama tego nie ro
   sim.config.set("StopTransactionOnInvalidId", "0");
   const reply = await sim.send("StartTransaction", { connectorId: 1, idTag: "OBCA", meterStart: 0, timestamp: new Date().toISOString() });
   assert.equal(reply.idTagInfo.status, "Invalid");
-  sim.transaction = { id: reply.transactionId, tag: "OBCA" };
+  sim.connector().transaction = { id: reply.transactionId, tag: "OBCA" };
   const tx = await until(async () => (await sessions("ROGUE")).find((t: any) => t.stopped_at), "zatrzymanie");
   assert.equal(tx.auth_status, "Invalid");
 });
@@ -229,7 +229,7 @@ test("adres dla wallboxa pomija karty wirtualne i lokalne", () => {
   assert.deepEqual(lanAddresses({ "Wi-Fi": ip("192.168.1.20"), "vEthernet (WSL)": ip("172.20.0.1"), Ethernet: ip("169.254.3.4"), lo: ip("127.0.0.1", true) }), ["192.168.1.20"]);
 });
 
-test("raport sumuje kWh na osobę, trzyma się okresu i pamięta usuniętą kartę", async () => {
+test("raport sumuje kWh na kartę, trzyma się okresu i pamięta usuniętą kartę", async () => {
   const sim = await connect("RAPORT");
   await ready("RAPORT");
   for (const [idTag, label] of [["R1", "Anna"], ["R2", "Anna"], ["R3", "Bartek"]]) await api("/cards", "POST", { idTag, label });
@@ -246,7 +246,11 @@ test("raport sumuje kWh na osobę, trzyma się okresu i pamięta usuniętą kart
   const query = "from=2025-02-28T23:00:00Z&to=2025-03-31T22:00:00Z&tz=Europe/Warsaw";
   const { body } = await api(`/report?${query}`);
   assert.deepEqual(body, {
-    people: [{ org: "", who: "Anna", cards: ["R1", "R2"], sessions: 2, energyWh: 12_750 }, { org: "", who: "Bartek", cards: ["R3"], sessions: 1, energyWh: 4_000 }],
+    cards: [
+      { org: "", label: "Anna", holder: "", card: "R1", sessions: 1, energyWh: 10_500 },
+      { org: "", label: "Bartek", holder: "", card: "R3", sessions: 1, energyWh: 4_000 },
+      { org: "", label: "Anna", holder: "", card: "R2", sessions: 1, energyWh: 2_250 },
+    ],
     energyWh: 16_750,
     sessions: 3,
   });
@@ -283,7 +287,7 @@ test("organizacje: właściciel widzi i obsługuje tylko swoje stacje, karty i r
   const stateA = (await asA("/state")).body;
   assert.deepEqual(stateA.stations.map((s: any) => s.id), ["ORG-A"]);
   assert.deepEqual(stateA.cards, []);
-  for (const key of ["organizations", "unknownStations", "simulator", "ocppUrls"]) assert.equal(key in stateA, false, key);
+  for (const key of ["organizations", "unknownStations", "simulators", "ocppUrls"]) assert.equal(key in stateA, false, key);
 
   // Nieznana karta trafia tylko do organizacji, na której stacji ją przyłożono.
   assert.equal(await simA.tap("WSPOLNA"), "Invalid");
@@ -321,7 +325,7 @@ test("organizacje: właściciel widzi i obsługuje tylko swoje stacje, karty i r
 
   const query = "from=2026-01-01&to=2099-01-01";
   const report = (await asA(`/report?${query}&org=${b.id}`)).body; // próba podejrzenia Bety
-  assert.deepEqual(report.people.map((p: any) => [p.org, p.who]), [["Alfa", "Anna z Alfy"]]);
+  assert.deepEqual(report.cards.map((c: any) => [c.org, c.label]), [["Alfa", "Anna z Alfy"]]);
   assert.equal((await asB(`/report?${query}&org=all`)).body.sessions, 0);
   assert.equal((await api(`/report?${query}&org=${a.id}`)).body.sessions, 1);
   const file = await fetch(`http://127.0.0.1:${server.port}/api/report.xlsx?${query}&org=all`, { headers: { cookie: a.cookie } });
@@ -344,8 +348,8 @@ test("właściciel nie ma dostępu do funkcji administratora", async () => {
   const forbidden: [string, string][] = [
     ["/organizations", "POST"], [`/organizations/${id}`, "PATCH"], [`/organizations/${id}`, "DELETE"], [`/organizations/${id}/stations`, "PUT"],
     [`/organizations/${id}/users`, "POST"], ["/users/1/password", "POST"], ["/users/1", "DELETE"], ["/cards/1/organization", "PUT"],
-    ["/stations", "POST"], ["/stations/GUARD", "PATCH"], ["/stations/GUARD", "DELETE"], ["/stations/GUARD/reset", "POST"],
-    ["/stations/GUARD/secure", "POST"], ["/audit", "GET"], ["/stations/GUARD/outlet", "PUT"], ["/stations/GUARD/config", "GET"], ["/stations/GUARD/config", "POST"], ["/stations/GUARD/messages", "GET"], ["/simulator/plug", "POST"],
+    [`/organizations/${id}/renew`, "POST"], ["/stations", "POST"], ["/stations/GUARD", "PATCH"], ["/stations/GUARD", "DELETE"], ["/stations/GUARD/reset", "POST"],
+    ["/stations/GUARD/secure", "POST"], ["/audit", "GET"], ["/stations/GUARD/outlet", "PUT"], ["/stations/GUARD/config", "GET"], ["/stations/GUARD/config", "POST"], ["/stations/GUARD/messages", "GET"], ["/simulator/GUARD/1/plug", "POST"],
   ];
   for (const [path, method] of forbidden) assert.equal((await api(path, method, method === "GET" ? undefined : {}, owner)).status, 403, `${method} ${path}`);
 });
@@ -439,8 +443,8 @@ test("właściciel zmienia limit swojej stacji, ale nie granicę instalatora", a
 });
 
 test("gniazdo i kabel rozpoznane po kodzie modelu", () => {
-  for (const model of ["MEV22DREWNNT2", "mev22drewgnt2s", "MEV22DREWNNT2S", "EVC1200P4011"]) assert.equal(detectOutlet(model), "socket", model);
-  for (const model of ["MEV11DREWN6T2", "MEV22DREWG6T2", "MEV22DREW5T2", "EVC1210P1000"]) assert.equal(detectOutlet(model), "cable", model);
+  for (const model of ["MEV22DREWNNT2", "mev22drewgnt2s", "MEV22DREWNNT2S", "MEVC44DREWGNT2S", "MEVC44DREWGNT2NF", "EVC1200P4011"]) assert.equal(detectOutlet(model), "socket", model);
+  for (const model of ["MEV11DREWN6T2", "MEV22DREWG6T2", "MEV22DREW5T2", "MEVC44DREWG6T2P", "MEVC44DREWG5T2C", "EVC1210P1000"]) assert.equal(detectOutlet(model), "cable", model);
   for (const model of [null, "", "TeltoCharge", "EVC16150"]) assert.equal(detectOutlet(model), undefined, String(model));
 });
 
@@ -491,4 +495,81 @@ test("blokada kabla tylko dla gniazda, a stacja bez tego ustawienia zgłasza odm
   assert.equal((await lock()).body.cable_lock_state, "rejected");
   await api("/stations/RODZAJ/outlet", "PUT", { outlet: "cable" });
   assert.equal((await lock()).status, 409);
+});
+
+/** Stacja z dwoma podłączonymi autami i działającymi sesjami. */
+async function twoCars(id: string) {
+  const sim = await connect(id, { connectors: 2, model: "MEVC44DREWGNT2S" });
+  await until(async () => (await station(id))?.connectors.length === 3, "złącza 0, 1 i 2");
+  await sim.plug(1);
+  await sim.plug(2);
+  for (const connectorId of [1, 2]) assert.equal((await api(`/stations/${id}/start`, "POST", { connectorId })).body.status, "Accepted");
+  await until(async () => (await station(id)).transactions.filter((t: any) => t.current_a > 0).length === 2, "dwie sesje");
+  return sim;
+}
+/** Prąd sesji na złączach 1 i 2. */
+const currents = async (id: string) => {
+  const { transactions } = await station(id);
+  return [1, 2].map((n) => transactions.find((t: any) => t.connector_id === n)?.current_a);
+};
+const shows = (id: string, expected: (number | undefined)[]) => until(async () => JSON.stringify(await currents(id)) === JSON.stringify(expected), `prądy ${expected}`);
+
+test("stacja podwójna: dwie osobne sesje, a koniec jednej nie przerywa drugiej", async () => {
+  const sim = await twoCars("DUO");
+  const [first, second] = [1, 2].map((n) => sim.connector(n).transaction!.id);
+  assert.notEqual(first, second);
+  assert.equal((await api("/stations/DUO/start", "POST", { connectorId: 2 })).status, 409);
+  assert.equal((await api("/stations/DUO/unlock", "POST", { connectorId: 2 })).status, 409);
+
+  await api("/stations/DUO/stop", "POST", { transactionId: first });
+  await until(async () => (await station("DUO")).transactions.length === 1, "koniec pierwszej sesji");
+  assert.equal((await station("DUO")).transactions[0].id, second);
+  assert.equal(sim.connector(2).status, "Charging");
+  assert.equal((await api("/stations/DUO/unlock", "POST", { connectorId: 1 })).body.status, "Unlocked");
+  assert.deepEqual([sim.connector(1).cableLocked, sim.connector(2).cableLocked], [false, true]);
+
+  await sim.unplug(1);
+  assert.equal((await station("DUO")).transactions.length, 1);
+  const names = (await sessions("DUO")).map((t: any) => t.station_name).sort();
+  assert.deepEqual(names, ["DUO, złącze 1", "DUO, złącze 2"]);
+});
+
+test("stacja podwójna: limit złącza działa obok limitu całej stacji i wraca po restarcie", async () => {
+  const sim = await twoCars("DUO-LIMIT");
+  const put = (connector: number, limitA: unknown, as = cookie) => api(`/stations/DUO-LIMIT/connectors/${connector}/limit`, "PUT", { limitA }, as);
+  const whole = (installerMaxA: unknown, limitA: unknown) => api("/stations/DUO-LIMIT/limit", "PUT", { installerMaxA, limitA });
+  await shows("DUO-LIMIT", [15.9, 15.9]);
+  assert.equal((await put(1, 10)).status, 409); // brak granicy od instalatora
+  await whole(32, null);
+  assert.equal((await put(1, 33)).status, 400);
+  assert.equal((await put(3, 10)).status, 404);
+  assert.equal((await put(0, 10)).status, 404);
+
+  assert.deepEqual((await put(2, 8)).body, { limit_a: 8, limit_state: "applied" });
+  await shows("DUO-LIMIT", [15.9, 8]);
+  assert.equal((await whole(6, null)).status, 409); // granica stacji poniżej limitu złącza
+  assert.equal((await whole(32, 14)).body.limit_state, "applied");
+  await shows("DUO-LIMIT", [7, 7]); // stacja dzieli 14 A na dwa auta
+
+  await api("/stations/DUO-LIMIT/reset", "POST");
+  await until(() => sim.limitA === undefined && sim.connector(2).limitA === undefined, "restart");
+  await until(() => sim.limitA === 14 && sim.connector(2).limitA === 8, "ponowione limity");
+
+  // Usunięcie jednego limitu nie rusza drugiego.
+  assert.deepEqual((await put(2, "")).body, { limit_a: null, limit_state: null });
+  assert.deepEqual([sim.limitA, sim.connector(2).limitA], [14, undefined]);
+});
+
+test("limit złącza zmienia też właściciel, a stacja z jednym złączem go nie ma", async () => {
+  await connect("DUO-ORG", { connectors: 2 });
+  await until(async () => (await station("DUO-ORG"))?.connectors.length === 3, "złącza");
+  await connect("SOLO");
+  await ready("SOLO");
+  const o = await organization("Kappa", ["DUO-ORG", "SOLO"]);
+  const other = await organization("Lambda", []);
+  for (const id of ["DUO-ORG", "SOLO"]) await api(`/stations/${id}/limit`, "PUT", { installerMaxA: 32, limitA: null });
+  const put = (id: string, as: string) => api(`/stations/${id}/connectors/1/limit`, "PUT", { limitA: 10 }, as);
+  assert.equal((await put("DUO-ORG", other.cookie)).status, 404);
+  assert.equal((await put("DUO-ORG", o.cookie)).body.limit_state, "applied");
+  assert.equal((await put("SOLO", o.cookie)).status, 409);
 });

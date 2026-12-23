@@ -5,7 +5,10 @@ import type { Db } from "./db.ts";
 import { createPortal } from "./portal.ts";
 import { SimulatedStation } from "./simulator.ts";
 
-const SIMULATOR_ID = "SYMULATOR-1";
+const SIMULATORS = [
+  { id: "SYMULATOR-1", name: "Stacja testowa (symulator)" },
+  { id: "SYMULATOR-2", name: "Stacja podwójna (symulator)", connectors: 2, model: "MEVC44DREWG6T2P (symulacja)" },
+];
 
 export interface ServerOptions {
   port: number;
@@ -28,19 +31,22 @@ export async function startServer(db: Db, options: ServerOptions) {
   await new Promise<void>((resolve, reject) => server.once("error", reject).listen(options.port, resolve));
   const port = (server.address() as AddressInfo).port;
 
-  let simulator: { id: string; station: SimulatedStation } | undefined;
+  const simulators = new Map<string, SimulatedStation>();
   if (options.simulator) {
-    await db.query("insert into stations (id, name) values ($1, 'Stacja testowa (symulator)') on conflict do nothing", [SIMULATOR_ID]);
-    simulator = { id: SIMULATOR_ID, station: new SimulatedStation({ url: `ws://127.0.0.1:${port}${OCPP_PATH}`, id: SIMULATOR_ID, speed: 60, meterIntervalMs: 5000 }) };
-    simulator.station.connect();
+    for (const { name, ...sim } of SIMULATORS) {
+      await db.query("insert into stations (id, name) values ($1, $2) on conflict do nothing", [sim.id, name]);
+      const station = new SimulatedStation({ url: `ws://127.0.0.1:${port}${OCPP_PATH}`, speed: 60, meterIntervalMs: 5000, ...sim });
+      station.connect();
+      simulators.set(sim.id, station);
+    }
   }
-  server.on("request", createPortal(db, central, { password: options.password, secret: options.secret, simulator }));
+  server.on("request", createPortal(db, central, { password: options.password, secret: options.secret, simulators }));
 
   return {
     port,
     central,
     async close() {
-      simulator?.station.close();
+      for (const station of simulators.values()) station.close();
       await central.close();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));

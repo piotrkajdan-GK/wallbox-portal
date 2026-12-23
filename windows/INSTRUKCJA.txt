@@ -1,4 +1,4 @@
-PORTAL WALLBOXÓW NA WINDOWS (wersja testowa)
+GREENCLOUDEV NA WINDOWS (wersja testowa)
 
 URUCHOMIENIE
 1. Kliknij plik ZIP prawym przyciskiem i wybierz "Wyodrębnij wszystkie".

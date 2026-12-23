@@ -13,18 +13,33 @@ export interface SimulatorOptions {
   meterIntervalMs?: number;
   reconnectMs?: number;
   model?: string;
+  /** Liczba złączy: 1 albo 2 w stacji podwójnej. */
+  connectors?: number;
 }
 
-interface Active {
+interface Connector {
   id: number;
-  tag: string;
+  status: string;
+  meterWh: number;
+  transaction: { id: number; tag: string } | undefined;
+  /** Limit złącza z TxDefaultProfile w amperach na fazę. */
+  limitA: number | undefined;
+  /** Czy rygiel trzyma kabel w gnieździe. */
+  cableLocked: boolean;
+  plugged: boolean;
+  authorizedTag: string | undefined;
+  lastTick: number;
+  meterTimer: NodeJS.Timeout | undefined;
 }
 
-/** Symuluje jednogniazdową stację OCPP 1.6J, wzorowaną na opisie TeltoCharge z wiki producenta. */
+/**
+ * Symuluje stację OCPP 1.6J, wzorowaną na opisie TeltoCharge z wiki producenta.
+ *
+ * Z dwoma złączami gra stację podwójną, która stosuje limit złącza i dzieli limit stacji po równo między ładujące auta.
+ * To zachowanie według standardu OCPP. Nie sprawdziliśmy, czy prawdziwa stacja podwójna działa tak samo.
+ */
 export class SimulatedStation extends EventEmitter {
-  status = "Available";
-  meterWh = 125_000;
-  transaction: Active | undefined;
+  readonly connectors: Connector[];
   readonly config = new Map<string, string>([
     ["AuthorizeRemoteTxRequests", "1"],
     ["AuthorizationCacheEnabled", "1"],
@@ -40,28 +55,41 @@ export class SimulatedStation extends EventEmitter {
   ]);
   private options: Required<Omit<SimulatorOptions, "password">> & { password?: string };
   private connection: OcppConnection | undefined;
-  /** Limit z ChargePointMaxProfile w amperach na fazę. */
+  /** Limit całej stacji z ChargePointMaxProfile w amperach na fazę. */
   limitA: number | undefined;
-  /** Czy rygiel trzyma kabel w gnieździe. */
-  cableLocked = false;
-  private plugged = false;
-  private authorizedTag: string | undefined;
-  private lastTick = Date.now();
+  /** Numery przyjętych profili, żeby dało się je usunąć: 0 to cała stacja, dalej numer złącza. */
+  private profiles = new Map<number, number>();
   private closed = false;
-  private meterTimer: NodeJS.Timeout | undefined;
   private reconnectTimer: NodeJS.Timeout | undefined;
 
   constructor(options: SimulatorOptions) {
     super();
-    this.options = { powerW: 11_000, speed: 1, meterIntervalMs: 0, reconnectMs: 5000, model: "TeltoCharge (symulacja)", ...options };
+    this.options = { powerW: 11_000, speed: 1, meterIntervalMs: 0, reconnectMs: 5000, model: "TeltoCharge (symulacja)", connectors: 1, ...options };
+    this.config.set("NumberOfConnectors", String(this.options.connectors));
+    this.connectors = Array.from({ length: this.options.connectors }, (_, i) => ({
+      id: i + 1, status: "Available", meterWh: 125_000, transaction: undefined, limitA: undefined, cableLocked: false,
+      plugged: false, authorizedTag: undefined, lastTick: Date.now(), meterTimer: undefined,
+    }));
   }
 
-  private get powerW(): number {
-    return Math.min(this.options.powerW, (this.limitA ?? Infinity) * 3 * 230);
+  connector(id = 1): Connector {
+    const found = this.connectors[id - 1];
+    if (!found) throw new Error(`Symulator nie ma złącza ${id}`);
+    return found;
   }
 
-  get isPlugged(): boolean {
-    return this.plugged;
+  // Skróty do pierwszego złącza, wygodne przy zwykłej stacji.
+  get status(): string {
+    return this.connector().status;
+  }
+  get cableLocked(): boolean {
+    return this.connector().cableLocked;
+  }
+
+  private powerW(c: Connector): number {
+    const charging = this.connectors.filter((other) => other.transaction).length || 1;
+    const amps = Math.min(c.limitA ?? Infinity, (this.limitA ?? Infinity) / charging);
+    return Math.min(this.options.powerW, amps * 3 * 230);
   }
 
   connect(): void {
@@ -72,7 +100,9 @@ export class SimulatedStation extends EventEmitter {
       this.emit("open");
       try {
         await this.send("BootNotification", { chargePointVendor: "Symulator", chargePointModel: this.options.model, firmwareVersion: "sim-1.0", chargePointSerialNumber: id });
-        await this.notify(this.status);
+        // Stacja podwójna zgłasza też złącze 0, czyli siebie jako całość.
+        if (this.connectors.length > 1) await this.send("StatusNotification", { connectorId: 0, status: "Available", errorCode: "NoError" });
+        for (const c of this.connectors) await this.notify(c, c.status);
       } catch {
         // Zerwane połączenie obsługuje zdarzenie "close".
       }
@@ -90,7 +120,7 @@ export class SimulatedStation extends EventEmitter {
 
   close(): void {
     this.closed = true;
-    clearInterval(this.meterTimer);
+    for (const c of this.connectors) clearInterval(c.meterTimer);
     clearTimeout(this.reconnectTimer);
     this.connection?.ws.terminate();
   }
@@ -105,103 +135,116 @@ export class SimulatedStation extends EventEmitter {
 
   // --- Działania kierowcy ---
 
-  async plug(): Promise<void> {
-    if (this.plugged) return;
-    this.plugged = true;
-    if (this.authorizedTag) await this.begin(this.authorizedTag);
-    else await this.notify("Preparing");
+  async plug(connectorId = 1): Promise<void> {
+    const c = this.connector(connectorId);
+    if (c.plugged) return;
+    c.plugged = true;
+    if (c.authorizedTag) await this.begin(c, c.authorizedTag);
+    else await this.notify(c, "Preparing");
   }
 
-  async unplug(): Promise<void> {
-    if (!this.plugged) return;
-    this.plugged = false;
-    if (this.transaction) await this.end("EVDisconnected");
-    if (this.flag("UnlockConnectorOnEVSideDisconnect")) this.cableLocked = false;
-    await this.notify("Available");
+  async unplug(connectorId = 1): Promise<void> {
+    const c = this.connector(connectorId);
+    if (!c.plugged) return;
+    c.plugged = false;
+    if (c.transaction) await this.end(c, "EVDisconnected");
+    if (this.flag("UnlockConnectorOnEVSideDisconnect")) c.cableLocked = false;
+    await this.notify(c, "Available");
   }
 
   /** Przyłożenie karty: zaczyna ładowanie, a ta sama karta przyłożona ponownie je kończy. Zwraca decyzję serwera. */
-  async tap(tag: string): Promise<string> {
-    if (this.transaction) {
-      if (this.transaction.tag !== tag) return "Ignored";
-      await this.end("Local", tag);
+  async tap(tag: string, connectorId = 1): Promise<string> {
+    const c = this.connector(connectorId);
+    if (c.transaction) {
+      if (c.transaction.tag !== tag) return "Ignored";
+      await this.end(c, "Local", tag);
       return "Stopped";
     }
     const { idTagInfo } = await this.send("Authorize", { idTag: tag });
-    if (idTagInfo.status === "Accepted") await this.grant(tag);
+    if (idTagInfo.status === "Accepted") await this.grant(c, tag);
     return idTagInfo.status;
   }
 
-  private async grant(tag: string): Promise<void> {
-    this.authorizedTag = tag;
-    if (this.plugged) await this.begin(tag);
-    else await this.notify("Preparing");
+  private async grant(c: Connector, tag: string): Promise<void> {
+    c.authorizedTag = tag;
+    if (c.plugged) await this.begin(c, tag);
+    else await this.notify(c, "Preparing");
   }
 
-  private async begin(tag: string): Promise<void> {
-    this.authorizedTag = undefined;
-    this.lastTick = Date.now();
-    const reply = await this.send("StartTransaction", { connectorId: 1, idTag: tag, meterStart: Math.round(this.meterWh), timestamp: new Date().toISOString() });
-    this.transaction = { id: reply.transactionId, tag };
+  private async begin(c: Connector, tag: string): Promise<void> {
+    c.authorizedTag = undefined;
+    const reply = await this.send("StartTransaction", { connectorId: c.id, idTag: tag, meterStart: Math.round(c.meterWh), timestamp: new Date().toISOString() });
+    this.tick();
+    c.transaction = { id: reply.transactionId, tag };
     if (reply.idTagInfo.status !== "Accepted" && this.flag("StopTransactionOnInvalidId")) {
-      await this.end("DeAuthorized");
+      await this.end(c, "DeAuthorized");
       return;
     }
-    this.cableLocked = true;
-    await this.notify("Charging");
-    await this.sendMeter();
-    this.scheduleMeter();
+    c.cableLocked = true;
+    await this.notify(c, "Charging");
+    await this.sendMeter(c);
+    this.scheduleMeter(c);
   }
 
-  private async end(reason: string, tag?: string): Promise<void> {
-    const tx = this.transaction;
+  private async end(c: Connector, reason: string, tag?: string): Promise<void> {
+    const tx = c.transaction;
     if (!tx) return;
-    clearInterval(this.meterTimer);
+    clearInterval(c.meterTimer);
     this.tick();
-    this.transaction = undefined;
-    await this.send("StopTransaction", { transactionId: tx.id, meterStop: Math.round(this.meterWh), timestamp: new Date().toISOString(), reason, ...(tag && { idTag: tag }) });
-    if (this.plugged) await this.notify("Finishing");
+    c.transaction = undefined;
+    await this.send("StopTransaction", { transactionId: tx.id, meterStop: Math.round(c.meterWh), timestamp: new Date().toISOString(), reason, ...(tag && { idTag: tag }) });
+    if (c.plugged) await this.notify(c, "Finishing");
   }
 
+  /** Dolicza energię wszystkim złączom. Wołamy to przed każdą zmianą, od której zależy ich moc. */
   private tick(): void {
     const now = Date.now();
-    if (this.transaction) this.meterWh += (this.powerW * this.options.speed * (now - this.lastTick)) / 3_600_000;
-    this.lastTick = now;
+    for (const c of this.connectors) {
+      if (c.transaction) c.meterWh += (this.powerW(c) * this.options.speed * (now - c.lastTick)) / 3_600_000;
+      c.lastTick = now;
+    }
   }
 
-  private scheduleMeter(): void {
-    clearInterval(this.meterTimer);
+  private scheduleMeter(c: Connector): void {
+    clearInterval(c.meterTimer);
     const ms = this.options.meterIntervalMs || Number(this.config.get("MeterValueSampleInterval")) * 1000;
-    this.meterTimer = setInterval(() => this.sendMeter().catch(() => {}), ms);
+    c.meterTimer = setInterval(() => this.sendMeter(c).catch(() => {}), ms);
   }
 
-  private async sendMeter(): Promise<void> {
-    if (!this.transaction) return;
+  private async sendMeter(c: Connector): Promise<void> {
+    if (!c.transaction) return;
     this.tick();
     const phases = ["L1", "L2", "L3"];
-    const amps = (this.powerW / 3 / 230).toFixed(1);
+    const power = this.powerW(c);
+    const amps = (power / 3 / 230).toFixed(1);
     const all: Payload[] = [
-      { measurand: "Energy.Active.Import.Register", unit: "Wh", value: String(Math.round(this.meterWh)) },
-      { measurand: "Power.Active.Import", unit: "W", value: String(this.powerW) },
+      { measurand: "Energy.Active.Import.Register", unit: "Wh", value: String(Math.round(c.meterWh)) },
+      { measurand: "Power.Active.Import", unit: "W", value: String(power) },
       ...phases.map((phase) => ({ measurand: "Current.Import", unit: "A", phase, value: amps })),
       ...phases.map((phase) => ({ measurand: "Voltage", unit: "V", phase: `${phase}-N`, value: "230" })),
     ];
     const wanted = this.config.get("MeterValuesSampledData")!.split(",");
     await this.send("MeterValues", {
-      connectorId: 1,
-      transactionId: this.transaction.id,
+      connectorId: c.id,
+      transactionId: c.transaction.id,
       meterValue: [{ timestamp: new Date().toISOString(), sampledValue: all.filter((s) => wanted.includes(s.measurand)) }],
     });
   }
 
-  private async notify(status: string): Promise<void> {
-    this.status = status;
-    this.emit("status", status);
-    await this.send("StatusNotification", { connectorId: 1, status, errorCode: "NoError", timestamp: new Date().toISOString() });
+  private async notify(c: Connector, status: string): Promise<void> {
+    c.status = status;
+    this.emit("status", status, c.id);
+    await this.send("StatusNotification", { connectorId: c.id, status, errorCode: "NoError", timestamp: new Date().toISOString() });
   }
 
   private flag(key: string): boolean {
     return /^(1|true)$/i.test(this.config.get(key) ?? "");
+  }
+
+  private setLimit(connectorId: number, amps: number | undefined): void {
+    this.tick();
+    if (connectorId === 0) this.limitA = amps;
+    else this.connector(connectorId).limitA = amps;
   }
 
   // --- Polecenia serwera ---
@@ -213,20 +256,29 @@ export class SimulatedStation extends EventEmitter {
 
   private async onCall(action: string, p: Payload): Promise<Payload> {
     switch (action) {
-      case "RemoteStartTransaction":
-        if (this.transaction || this.authorizedTag) return { status: "Rejected" };
-        this.after(() => (this.flag("AuthorizeRemoteTxRequests") ? this.tap(p.idTag) : this.grant(p.idTag)));
+      case "RemoteStartTransaction": {
+        const c = this.connectors[(p.connectorId ?? 1) - 1];
+        if (!c || c.transaction || c.authorizedTag) return { status: "Rejected" };
+        this.after(() => (this.flag("AuthorizeRemoteTxRequests") ? this.tap(p.idTag, c.id) : this.grant(c, p.idTag)));
         return { status: "Accepted" };
-      case "RemoteStopTransaction":
-        if (p.transactionId !== this.transaction?.id) return { status: "Rejected" };
-        this.after(() => this.end("Remote"));
+      }
+      case "RemoteStopTransaction": {
+        const c = this.connectors.find((one) => one.transaction?.id === p.transactionId);
+        if (!c) return { status: "Rejected" };
+        this.after(() => this.end(c, "Remote"));
         return { status: "Accepted" };
+      }
       case "Reset":
         this.after(async () => {
-          await this.end(p.type === "Hard" ? "HardReset" : "SoftReset");
-          this.authorizedTag = undefined;
-          this.limitA = undefined; // prawdziwa stacja też może zgubić limit
-          this.status = this.plugged ? "Preparing" : "Available";
+          // Prawdziwa stacja też może zgubić limity.
+          for (const c of this.connectors) {
+            await this.end(c, p.type === "Hard" ? "HardReset" : "SoftReset");
+            c.authorizedTag = undefined;
+            c.limitA = undefined;
+            c.status = c.plugged ? "Preparing" : "Available";
+          }
+          this.limitA = undefined;
+          this.profiles.clear();
           this.dropConnection();
         });
         return { status: "Accepted" };
@@ -245,29 +297,35 @@ export class SimulatedStation extends EventEmitter {
         if (!this.config.has(p.key)) return { status: "NotSupported" };
         if (p.key === "NumberOfConnectors") return { status: "Rejected" };
         this.config.set(p.key, p.value);
-        if (p.key === "MeterValueSampleInterval" && this.transaction) this.scheduleMeter();
+        if (p.key === "MeterValueSampleInterval") for (const c of this.connectors) if (c.transaction) this.scheduleMeter(c);
         return { status: "Accepted" };
       case "SetChargingProfile": {
-        // Jak TeltoCharge: inne profile są przyjmowane, ale nie zmieniają prądu.
+        // Jak TeltoCharge: zwykła stacja przyjmuje inne profile, ale nie zmieniają one prądu.
         const profile = p.csChargingProfiles;
-        if (profile.chargingProfilePurpose === "ChargePointMaxProfile" && profile.stackLevel === Number(this.config.get("ChargeProfileMaxStackLevel"))) {
-          this.tick();
-          this.limitA = profile.chargingSchedule.chargingSchedulePeriod[0].limit;
+        const highest = profile.stackLevel === Number(this.config.get("ChargeProfileMaxStackLevel"));
+        const forStation = profile.chargingProfilePurpose === "ChargePointMaxProfile" && p.connectorId === 0;
+        const forConnector = profile.chargingProfilePurpose === "TxDefaultProfile" && p.connectorId > 0 && this.connectors.length > 1;
+        if (highest && (forStation || forConnector)) {
+          this.setLimit(p.connectorId, profile.chargingSchedule.chargingSchedulePeriod[0].limit);
+          this.profiles.set(profile.chargingProfileId, p.connectorId);
         }
         return { status: "Accepted" };
       }
       case "ClearChargingProfile": {
-        const known = this.limitA !== undefined;
-        this.tick();
-        this.limitA = undefined;
-        return { status: known ? "Accepted" : "Unknown" };
+        const connectorId = this.profiles.get(p.id);
+        if (connectorId === undefined) return { status: "Unknown" };
+        this.setLimit(connectorId, undefined);
+        this.profiles.delete(p.id);
+        return { status: "Accepted" };
       }
       case "UnlockConnector":
-        this.cableLocked = false;
+        this.connector(p.connectorId).cableLocked = false;
         return { status: "Unlocked" };
       case "TriggerMessage":
         if (p.requestedMessage === "StatusNotification") {
-          this.after(() => this.notify(this.status));
+          this.after(async () => {
+            for (const c of this.connectors) await this.notify(c, c.status);
+          });
           return { status: "Accepted" };
         }
         return { status: "NotImplemented" };

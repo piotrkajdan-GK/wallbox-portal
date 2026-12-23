@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title Portal wallboxow
+title GreenCloudEV
 cd /d "%~dp0"
 if not exist "node.exe" (
   echo Najpierw wypakuj caly plik ZIP, a potem uruchom ten plik z wypakowanego folderu.

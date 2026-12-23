@@ -1,4 +1,4 @@
-# Portal na własnym serwerze
+# GreenCloudEV na własnym serwerze
 
 Instrukcja dla osoby, która ma dostęp do serwera. Cała instalacja to jeden skrypt. Uruchamia portal, bazę danych, HTTPS z automatycznym certyfikatem i codzienne kopie bazy.
 
@@ -66,7 +66,7 @@ Zacznij od jednej stacji, najlepiej w biurze.
 
 ## 6. Hasło dla każdej stacji
 
-Bez hasła każdy, kto zna numer stacji, może się pod nią podszyć. Portal pokazuje takie stacje na górze strony „Stacje”.
+Bez hasła każdy, kto zna numer stacji, może się pod nią podszyć. Portal wymienia takie stacje na dole strony „Stacje”.
 
 1. Otwórz szczegóły stacji i kliknij **Zabezpiecz hasłem**. Zapisz hasło, bo portal pokaże je tylko raz.
 2. Jeśli stacja nie przyjęła hasła, wpisz je w aplikacji producenta. [Morek](https://morek.freshdesk.com/en/support/solutions/articles/204000001150) ma tam pole Authorization Key.

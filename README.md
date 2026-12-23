@@ -1,6 +1,8 @@
-# Portal wallboxów
+# GreenCloudEV
 
-Portal operatora i serwer OCPP 1.6J w jednej aplikacji. To wersja testowa.
+Portal operatora i serwer OCPP 1.6J w jednej aplikacji. To wersja testowa, a nazwa jest tymczasowa.
+
+Nazwy techniczne (`wallbox-portal`, `wallbox-db`) zostają bez zmian. Zmiana w `render.yaml` albo `compose.yaml` mogłaby utworzyć nową, pustą bazę i inny adres dla stacji.
 
 Co potrafi:
 
@@ -8,8 +10,10 @@ Co potrafi:
 - autoryzuje i zatrzymuje ładowanie z przeglądarki,
 - autoryzuje ładowanie kartami RFID (dodawanie, blokowanie, wykrywanie nieznanych kart),
 - zapisuje historię sesji i dziennik wszystkich komunikatów OCPP,
-- tworzy raport kWh na osobę za wybrany okres i zapisuje go do arkusza Excel,
-- dzieli stacje między organizacje z osobnymi kontami właścicieli,
+- tworzy raport kWh na kartę za wybrany okres i zapisuje go do Excela lub CSV,
+- dzieli stacje między organizacje z kontami w trzech rolach,
+- przechowuje dane do faktury i przypomina o końcu subskrypcji,
+- zapisuje logi stacji do pliku na potrzeby serwisu,
 - odczytuje i zmienia ustawienia OCPP stacji,
 - ma wbudowany symulator stacji.
 
@@ -63,14 +67,43 @@ Opis krok po kroku jest w pliku [INSTRUKCJA-SERWER.md](INSTRUKCJA-SERWER.md). In
 
 ## Organizacje i uprawnienia
 
-Administrator loguje się loginem `admin` i hasłem `ADMIN_PASSWORD`. Tworzy organizacje, przydziela im stacje i zakłada konta właścicieli.
+Administrator loguje się loginem `admin` i hasłem `ADMIN_PASSWORD`. Tworzy organizacje, przydziela im stacje i zakłada konta. Organizacja może mieć wiele kont, także wielu właścicieli. Każde konto działa tylko w swojej organizacji.
 
-Właściciel widzi tylko swoją organizację: status stacji, start i stop ładowania, limit prądu, blokada kabla, karty RFID, historię i raport. Nie ma dostępu do pozostałych ustawień stacji.
+Role są wzorowane na [Zaptec](https://docs.zaptec.com/docs/roles-and-permissions):
+
+| | Właściciel | Użytkownik | Serwis |
+| --- | --- | --- | --- |
+| Status stacji, start ładowania | tak | tak | tak |
+| Zatrzymanie ładowania | każde | tylko własne | każde |
+| Sesje | całej organizacji | tylko własne | nie |
+| Raporty, karty RFID, dane do faktury | tak | nie | nie |
+| Limit prądu, blokada kabla, logi stacji | tak | nie | tak |
+| Prąd od instalatora, rodzaj stacji, ustawienia OCPP, restart | nie | nie | tak |
+
+Własne ładowania użytkownika to te, które uruchomił w portalu, i te z karty przypisanej do jego konta. Serwis nie widzi w portalu, kto ładuje, ale logi stacji zawierają numery kart. Hasło stacji zmienia tylko administrator.
 
 - Stacja należy najwyżej do jednej organizacji.
 - Karta działa tylko na stacjach swojej organizacji. Karta bez organizacji działa tylko na stacjach bez organizacji.
 - Ten sam numer karty może być dodany w kilku organizacjach niezależnie.
 - Sesja zostaje w historii organizacji, do której stacja należała w chwili startu.
+- Konto organizacji widzi logi stacji dopiero od chwili jej przydzielenia.
+
+### Zmiana posiadacza karty
+
+Po zmianie nazwy lub posiadacza wcześniejsze ładowania zostają przy poprzedniej osobie. Opcja „To tylko poprawka” zmienia też wcześniejsze ładowania obecnego posiadacza. Pierwsze wpisanie posiadacza zawsze uzupełnia historię. Każdą zmianę pokazuje „Historia” przy karcie.
+
+### Subskrypcja
+
+Daty ustawia administrator. Na 30 dni przed końcem przypomnienie widzi właściciel i administrator. Właściciel może poprosić o przedłużenie, a administrator przedłuża je o rok. Portal nie pobiera płatności, nie wysyła wiadomości i po upływie terminu niczego nie blokuje.
+
+## Status sesji
+
+| Status | Kiedy |
+| --- | --- |
+| Trwa | Sesja nie ma końca |
+| Zatrzymane z portalu | Powód `Remote` |
+| Zatrzymane przy stacji | Karta, odłączenie auta i pozostałe zwykłe powody |
+| Błąd | Brak autoryzacji, zanik zasilania, restart, zatrzymanie awaryjne, utracony koniec sesji |
 
 ## Limit prądu ładowania
 
@@ -79,6 +112,14 @@ Limit z portalu ma działać tylko w dół. Administrator wpisuje przy stacji pr
 Limit jest wysyłany jako `ChargePointMaxProfile` na najwyższym poziomie stosu, bo [inne profile TeltoCharge przyjmuje, ale ich nie stosuje](https://community.teltonika.lt/t/teltocharge-evc16150-fw-v1-16-4-ocpp-txdefaultprofile-txprofile-accepted-but-not-applied/22369). Jeśli zmierzony prąd przekracza limit, portal pokazuje ostrzeżenie.
 
 Limit z portalu nie zastępuje zabezpieczeń ani DLM. Na forum Teltoniki [pracownik producenta pisze](https://community.teltonika.lt/t/power-limit-for-dynamic-load-balancing/13536), że OCPP ma pierwszeństwo przed ustawieniami lokalnymi, dlatego działanie DLM z włączonym OCPP trzeba sprawdzić na miejscu.
+
+### Stacje podwójne
+
+Stacja z dwoma złączami, na przykład Morek CORE 2x22 kW, to jedna stacja z jednym ID. Każde złącze ma w portalu numer, własny status, sesję i limit. Cała stacja należy do jednej organizacji.
+
+Limit stacji i prąd od instalatora dotyczą sumy złączy (`ChargePointMaxProfile` na złączu 0). Limit złącza jest wysyłany jako `TxDefaultProfile` na tym złączu. Ostrzeżenie o limicie stacji porównuje go z sumą prądów wszystkich sesji. Portal zna najwyższy prąd fazowy sesji, więc dwa auta jednofazowe na różnych fazach mogą dać ostrzeżenie na wyrost.
+
+Działanie na prawdziwej stacji podwójnej nie zostało sprawdzone. Symulator zakłada zachowanie zgodne ze standardem OCPP.
 
 ## Blokada kabla w gnieździe
 
@@ -105,9 +146,9 @@ npm run typecheck
 npm test
 ```
 
-`TEST_DATABASE_URL` uruchamia te same testy na pustej bazie PostgreSQL.
+`TEST_DATABASE_URL` i `TEST_DATABASE_URL_2` uruchamiają te same testy na dwóch pustych bazach PostgreSQL.
 
-Osobny symulator w terminalu: `npm run simulator -- ws://localhost:3000/ocpp/ TEST-1`.
+Osobny symulator w terminalu: `npm run simulator -- ws://localhost:3000/ocpp/ TEST-1`. Stacja podwójna bez hasła: `npm run simulator -- ws://localhost:3000/ocpp/ TEST-2 "" 2`.
 
 ## Bezpieczeństwo
 
